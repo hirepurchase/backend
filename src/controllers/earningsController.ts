@@ -111,3 +111,151 @@ export async function getMyEarnings(req: AuthenticatedRequest, res: Response): P
     res.status(500).json({ error: 'Failed to load your earnings' });
   }
 }
+
+const STAGE_LABEL: Record<string, string> = {
+  NOT_STARTED: 'Not part of the scheme yet',
+  OPEN: 'Month still running — figures can change',
+  NOT_CLOSED: 'Month ended — waiting to be closed',
+  AWAITING_APPROVAL: 'Closed — waiting for approval',
+  APPROVED: 'Approved — payment on its way',
+  PAID: 'Paid',
+  NOTHING: 'Nothing earned this month',
+};
+
+/**
+ * GET /earnings/mine/month/:month — one month in detail for the signed-in
+ * agent or cluster leader: each sale and the commission kept, the completion
+ * commission with every customer it covers, leader pay by measure (leaders),
+ * and for each whether it has been paid, when, and the reference.
+ */
+export async function getMyEarningsMonth(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const me = req.user as AdminUserPayload;
+    const month = String(req.params.month || '');
+    const m = /^(\d{4})-(\d{2})$/.exec(month);
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 12) {
+      res.status(400).json({ error: 'Month must be YYYY-MM' });
+      return;
+    }
+    const now = new Date();
+    const thisMonth = monthKey(now);
+    if (month > thisMonth) {
+      res.status(400).json({ error: 'That month has not started yet' });
+      return;
+    }
+    const from = new Date(Number(m[1]), Number(m[2]) - 1, 1);
+    const to = new Date(Number(m[1]), Number(m[2]), 1);
+    const ended = now >= to;
+
+    // ── Sales: commission kept at each sale approved this month.
+    const ledger = await db.agentDepositLedger.findMany({
+      where: { agentId: me.id, status: { not: 'CANCELLED' }, createdAt: { gte: from, lt: to } },
+      orderBy: { createdAt: 'asc' },
+      select: { contractId: true, contractNumber: true, customerName: true, createdAt: true, depositAmount: true, commissionAmount: true, amountDueCompany: true, amountPaid: true, outstandingBalance: true, status: true },
+    });
+    const sales = ledger.map((l: any) => ({
+      contractId: l.contractId,
+      contractNumber: l.contractNumber,
+      customerName: l.customerName,
+      date: l.createdAt,
+      deposit: l.depositAmount,
+      commissionKept: l.commissionAmount,
+      dueToCompany: l.amountDueCompany,
+      paidIn: l.amountPaid,
+      stillToPayIn: l.outstandingBalance,
+      depositStatus: l.status === 'PAID' ? 'PAID_IN' : 'NOT_PAID_IN',
+    }));
+
+    // Payments through the system for this month, latest first.
+    const transfers = await db.commissionTransfer.findMany({
+      where: { recipientId: me.id, month },
+      orderBy: { createdAt: 'desc' },
+      select: { kind: true, status: true, failureReason: true, createdAt: true, completedAt: true, gateway: true },
+    });
+    const transferFor = (kind: string) => {
+      const t = transfers.find((x: any) => x.kind === kind);
+      return t ? { status: t.status, gateway: t.gateway, failureReason: t.failureReason, at: t.completedAt ?? t.createdAt } : null;
+    };
+
+    // ── Completion commission.
+    const acp = await import('../services/agentCompletionPayService');
+    const cView = await acp.getMonth(month, { agentIds: [me.id] });
+    const cLine = cView.agents.find((a) => a.agentId === me.id) ?? null;
+    const coveredIds = (cLine?.contracts ?? []).map((c) => c.id);
+    const names = coveredIds.length
+      ? await db.hirePurchaseContract.findMany({ where: { id: { in: coveredIds } }, select: { id: true, customer: { select: { firstName: true, lastName: true } } } })
+      : [];
+    const nameById = new Map(names.map((n: any) => [n.id, `${n.customer.firstName} ${n.customer.lastName}`.trim()]));
+    const stageOf = (periodStatus: string, lineStatus: string | undefined, total: number, beforeStart: boolean) => {
+      if (beforeStart) return 'NOT_STARTED';
+      if (periodStatus === 'PREVIEW') return total > 0 ? (ended ? 'NOT_CLOSED' : 'OPEN') : (ended ? 'NOTHING' : 'OPEN');
+      if (total <= 0) return 'NOTHING';
+      if (lineStatus === 'PAID') return 'PAID';
+      return periodStatus === 'APPROVED' ? 'APPROVED' : 'AWAITING_APPROVAL';
+    };
+    const cTotal = cLine?.total ?? 0;
+    const cStage = stageOf(cView.status, cLine?.status, cTotal, cView.beforeStart);
+    const completion = {
+      stage: cStage,
+      stageLabel: STAGE_LABEL[cStage],
+      settings: { amountPerCompletion: cView.settings.amountPerCompletion, threshold: cView.settings.threshold, maxPerMonth: cView.settings.maxPerMonth ?? null },
+      completedToDate: cLine?.completedToDate ?? 0,
+      completedThisMonth: cLine?.completedThisMonth ?? 0,
+      qualified: cLine?.qualified ?? false,
+      toGo: cLine?.toGo ?? cView.settings.threshold,
+      count: cLine?.count ?? 0,
+      carriedOver: cLine?.carriedOver ?? 0,
+      rate: cLine?.rate ?? cView.settings.amountPerCompletion,
+      total: cTotal,
+      paidAt: cLine?.paidAt ?? null,
+      reference: cLine?.reference ?? null,
+      transfer: transferFor('AGENT_COMPLETION'),
+      customers: (cLine?.contracts ?? []).map((c) => ({ contractId: c.id, contractNumber: c.contractNumber, customerName: nameById.get(c.id) ?? null, completedAt: c.completedAt })),
+    };
+
+    // ── Cluster leader pay (leaders only).
+    let leader: any = null;
+    if (me.role === 'CLUSTER_AGENT') {
+      const { getMonth } = await import('../services/clusterScorecard/periods');
+      const { INDICATOR_BY_KEY } = await import('../services/clusterScorecard/definitions');
+      const lView = await getMonth(month, [me.id]);
+      const card = lView.leaders.find((l) => l.leaderId === me.id) ?? null;
+      const lTotal = card?.total ?? 0;
+      const lStage = stageOf(lView.status, card?.status, lTotal, !!lView.beforeEffective);
+      leader = {
+        stage: lStage,
+        stageLabel: lView.beforeEffective ? 'Before leader pay started — not paid' : STAGE_LABEL[lStage],
+        agentCount: card?.agentCount ?? 0,
+        base: card?.base ?? 0,
+        deductions: card?.deductions ?? 0,
+        total: lTotal,
+        paidAt: card?.paidAt ?? null,
+        reference: card?.reference ?? null,
+        transfer: transferFor('CLUSTER_LEADER'),
+        // Only what earned (or deducted) money; nothing before leader pay started.
+        lines: (lView.beforeEffective ? [] : card?.lines ?? [])
+          .filter((l) => l.payout !== 0)
+          .map((l) => ({ label: INDICATOR_BY_KEY.get(l.key)?.label ?? l.key, count: l.count, explanation: l.explanation, payout: l.payout })),
+      };
+    }
+
+    const saleCommission = round2(sales.reduce((s: number, x: any) => s + x.commissionKept, 0));
+    const monthly = [completion, ...(leader ? [leader] : [])];
+    res.json({
+      month,
+      ended,
+      sales,
+      completion,
+      leader,
+      totals: {
+        saleCommission,
+        stillToPayIn: round2(sales.reduce((s: number, x: any) => s + x.stillToPayIn, 0)),
+        monthlyEarned: round2(monthly.reduce((s, x) => s + (x.stage === 'NOT_STARTED' ? 0 : x.total), 0)),
+        monthlyPaid: round2(monthly.reduce((s, x) => s + (x.stage === 'PAID' ? x.total : 0), 0)),
+      },
+    });
+  } catch (error) {
+    console.error('Earnings month error:', error);
+    res.status(500).json({ error: 'Failed to load that month' });
+  }
+}
