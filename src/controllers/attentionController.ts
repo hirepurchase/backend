@@ -41,6 +41,25 @@ export async function getAttention(req: AuthenticatedRequest, res: Response): Pr
         if (n) items.push({ key: 'reschedules', label: 'Reschedule requests waiting', count: n, href: '/admin/reschedules', tone: 'amber' });
       }));
     }
+    // Same audience as the Reschedules page it links to.
+    if (can(PERMISSIONS.EDIT_CONTRACT_VALUES)) {
+      jobs.push((async () => {
+        const { expiredCandidatesWhere } = await import('./rescheduleController');
+        const where = await expiredCandidatesWhere(admin);
+        const agg = await db.hirePurchaseContract.aggregate({ where, _count: { _all: true }, _sum: { outstandingBalance: true } });
+        if (agg._count._all) {
+          items.push({
+            key: 'expired',
+            label: 'Expired contracts that may need a reschedule',
+            count: agg._count._all,
+            amount: Math.round((agg._sum.outstandingBalance ?? 0) * 100) / 100,
+            detail: 'past their end date, still owing',
+            href: '/admin/reschedules?tab=EXPIRED',
+            tone: 'amber',
+          });
+        }
+      })());
+    }
     if (can(PERMISSIONS.APPROVE_TEMPORARY_UNLOCK)) {
       jobs.push(db.temporaryUnlockRequest.count({ where: { status: 'PENDING' } }).then((n: number) => {
         if (n) items.push({ key: 'unlocks', label: 'Temporary unlock requests waiting', count: n, href: '/admin/temporary-unlocks', tone: 'amber' });
@@ -86,7 +105,7 @@ export async function getAttention(req: AuthenticatedRequest, res: Response): Pr
       }
     }
 
-    const order = ['approvals', 'reschedules', 'unlocks', 'deposits', 'failed', 'agent-month', 'leader-month', 'payouts', 'numbers'];
+    const order = ['approvals', 'reschedules', 'expired', 'unlocks', 'deposits', 'failed', 'agent-month', 'leader-month', 'payouts', 'numbers'];
     items.sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key));
     res.json({ items, monthEnd });
   } catch (error) {

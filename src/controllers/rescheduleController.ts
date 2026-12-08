@@ -286,3 +286,82 @@ export async function runAutomaticReschedules(_req: AuthenticatedRequest, res: R
     fail(res, error, 'raise reschedule requests');
   }
 }
+
+/** Expired contracts still owing with no reschedule waiting: the where clause, scoped to the viewer. */
+export async function expiredCandidatesWhere(admin: AdminUserPayload): Promise<Record<string, unknown>> {
+  const now = new Date();
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const where: Record<string, unknown> = {
+    status: { in: ['ACTIVE', 'DEFAULTED'] },
+    endDate: { lt: today },
+    outstandingBalance: { gt: 0 },
+    reschedules: { none: { status: 'PENDING' } },
+  };
+  if (admin.role !== 'SUPER_ADMIN') {
+    const { applyCreatorScope } = await import('../services/scopeService');
+    applyCreatorScope(where, await resolveContractScope(admin));
+  }
+  return where;
+}
+
+// GET /reschedules/candidates?page=1&sort=balance|days — contracts past their end date, still owing, not yet rescheduled.
+export async function listRescheduleCandidates(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const admin = req.user as AdminUserPayload;
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const take = 25;
+    const sort = String(req.query.sort || 'days');
+    const search = String(req.query.search || '').trim();
+    const where = await expiredCandidatesWhere(admin);
+    if (search) {
+      (where as any).AND = [{ OR: [
+        { contractNumber: { contains: search, mode: 'insensitive' } },
+        { customer: { firstName: { contains: search, mode: 'insensitive' } } },
+        { customer: { lastName: { contains: search, mode: 'insensitive' } } },
+        { customer: { phone: { contains: search.replace(/\D/g, '') || search } } },
+      ] }];
+    }
+    const [rows, total, sums] = await Promise.all([
+      db.hirePurchaseContract.findMany({
+        where,
+        orderBy: sort === 'balance' ? { outstandingBalance: 'desc' } : { endDate: 'asc' },
+        skip: (page - 1) * take,
+        take,
+        select: {
+          id: true, contractNumber: true, endDate: true, originalEndDate: true, outstandingBalance: true, penaltyOutstanding: true,
+          status: true, rescheduleCount: true, paymentFrequency: true,
+          customer: { select: { firstName: true, lastName: true, phone: true } },
+          createdBy: { select: { firstName: true, lastName: true } },
+          managedDevice: { select: { actualState: true } },
+          reschedules: { orderBy: { createdAt: 'desc' }, take: 1, select: { status: true, decidedAt: true, rejectReason: true } },
+        },
+      }),
+      db.hirePurchaseContract.count({ where }),
+      db.hirePurchaseContract.aggregate({ where, _sum: { outstandingBalance: true, penaltyOutstanding: true } }),
+    ]);
+    const now = Date.now();
+    res.json({
+      candidates: rows.map((c: any) => ({
+        id: c.id,
+        contractNumber: c.contractNumber,
+        customerName: `${c.customer.firstName} ${c.customer.lastName}`.trim(),
+        customerPhone: c.customer.phone,
+        agentName: c.createdBy ? `${c.createdBy.firstName} ${c.createdBy.lastName}`.trim() : null,
+        endDate: c.endDate,
+        daysPastEnd: Math.max(0, Math.floor((now - new Date(c.endDate).getTime()) / 86_400_000)),
+        balance: c.outstandingBalance,
+        lateCharges: c.penaltyOutstanding ?? 0,
+        status: c.status,
+        phone: c.managedDevice?.actualState ?? null,
+        rescheduleCount: c.rescheduleCount ?? 0,
+        lastRequest: c.reschedules[0] ?? null,
+      })),
+      total,
+      totalBalance: Math.round(((sums._sum.outstandingBalance ?? 0) + (sums._sum.penaltyOutstanding ?? 0)) * 100) / 100,
+      page,
+      pages: Math.max(1, Math.ceil(total / take)),
+    });
+  } catch (error) {
+    fail(res, error, 'load expired contracts');
+  }
+}

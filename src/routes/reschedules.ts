@@ -3,6 +3,7 @@ import { authenticateAdmin, requireAnyPermission } from '../middleware/auth';
 import { PERMISSIONS } from '../constants/permissions';
 import {
   approveRescheduleRequest,
+  listRescheduleCandidates,
   createContractReschedule,
   getReschedule,
   getRescheduleConfig,
@@ -31,6 +32,8 @@ router.get('/contract/:contractId/preview', ASK, previewContractReschedule);
 router.post('/contract/:contractId', ASK, createContractReschedule);
 router.get('/contract/:contractId', SEE, listContractReschedules);
 
+// Registered before '/:id' so the literal path is not taken for an id.
+router.get('/candidates', ASK, listRescheduleCandidates);
 router.get('/', DECIDE, listReschedules);
 router.get('/:id', SEE, getReschedule);
 router.post('/:id/approve', DECIDE, approveRescheduleRequest);
