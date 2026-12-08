@@ -16,6 +16,7 @@ import {
   setPayoutGateway,
 } from '../services/payouts/commissionPayouts';
 import { isPaystackConfigured } from '../services/gateways/paystack';
+import { fundingReport } from '../services/payouts/fundingReport';
 import { hubtelPayoutBlockReason } from '../services/payouts/hubtelSendMoney';
 
 const me = (req: AuthenticatedRequest) => req.user as AdminUserPayload;
@@ -24,6 +25,14 @@ function fail(res: Response, error: unknown) {
   if (error instanceof PayoutError) return res.status(error.status).json({ error: error.message });
   console.error('Commission payout error:', error);
   return res.status(500).json({ error: 'Something went wrong' });
+}
+
+// GET /commission-payouts/funding/:month — how much must be in the payout account for the month
+export async function getFunding(req: AuthenticatedRequest, res: Response) {
+  try {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(req.params.month)) throw new PayoutError('Month must be YYYY-MM');
+    res.json(await fundingReport(req.params.month));
+  } catch (e) { fail(res, e); }
 }
 
 // GET /commission-payouts/:kind/:month
