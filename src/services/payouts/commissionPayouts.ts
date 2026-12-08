@@ -443,35 +443,3 @@ export async function transferBlocksManualPay(kind: PayoutKind, payoutId: string
   if (!t) return null;
   return t.status === 'SUCCESS' ? 'This was paid through the system; it cannot be changed by hand.' : 'A payment to this person is in progress.';
 }
-
-/**
- * A small test payment through Hubtel to a number the super admin types, to
- * prove Send Money works from this server. Not commission: no payout row is
- * touched; it is recorded in the audit trail only.
- */
-export async function hubtelTestSend(params: { adminId: string; phone: string; network: string; amount?: number }) {
-  const block = hubtelPayoutBlockReason();
-  if (block) throw new PayoutError(block, 409);
-  const digits = String(params.phone || '').replace(/\D/g, '');
-  const local = digits.startsWith('233') ? `0${digits.slice(3)}` : digits;
-  if (!/^0\d{9}$/.test(local)) throw new PayoutError('Enter a 10-digit mobile money number, e.g. 024xxxxxxx');
-  const network = String(params.network || '').toUpperCase();
-  if (!['MTN', 'TELECEL', 'VODAFONE', 'AIRTELTIGO'].includes(network)) throw new PayoutError('Choose the network: MTN, Telecel or AirtelTigo');
-  const amount = round2(Math.min(Math.max(Number(params.amount) || 1, 1), 5));
-  const now = new Date();
-  const reference = transferReference('TEST', `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`);
-  let result: any;
-  try {
-    result = await hubtelSendMoney({ amount, phone: local, network, name: 'Payout test', reference, description: 'Payout test' });
-  } catch (err: any) {
-    result = { state: 'UNKNOWN', code: null, fee: null, externalRef: null, message: `No answer from Hubtel (${err?.code || err?.message || 'timeout'}). If the money arrives, it worked; if Hubtel timed out, the server IP may not be whitelisted.` };
-  }
-  await createAuditLog({
-    userId: params.adminId,
-    action: 'HUBTEL_PAYOUT_TEST',
-    entity: 'CommissionTransfer',
-    entityId: reference,
-    newValues: { amount, network, phone: `${local.slice(0, 3)}****${local.slice(-3)}`, reference, state: result.state, code: result.code, httpStatus: result.httpStatus ?? null, message: result.message },
-  });
-  return { reference, amount, state: result.state, code: result.code ?? null, message: result.message, fee: result.fee ?? null, transactionId: result.externalRef ?? null };
-}

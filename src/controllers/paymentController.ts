@@ -1427,6 +1427,19 @@ export async function handleHubtelCallback(req: Request, res: Response): Promise
 
     console.log('Hubtel callback received:', req.body);
 
+    // A payment from the test page belongs to no contract: keep it and stop.
+    const cbData = req.body?.Data ?? req.body?.data ?? {};
+    const cbRef = String(cbData.ClientReference ?? cbData.clientReference ?? '');
+    const tests = await import('../services/gatewayTests');
+    if (tests.isHubtelCollectTestRef(cbRef)) {
+      const code = String(req.body?.ResponseCode ?? req.body?.responseCode ?? '');
+      const raw = String(cbData.Status ?? cbData.status ?? '').toUpperCase();
+      const state = code === '0000' || ['PAID', 'SUCCESS'].includes(raw) ? 'SUCCESS' : code === '0001' || (!code && !raw) ? 'PENDING' : 'FAILED';
+      await tests.recordGatewayTestNotification(cbRef, 'callback', { state, code: code || null, message: String(cbData.Description ?? req.body?.Message ?? ''), fee: Number.isFinite(Number(cbData.Charges)) ? Number(cbData.Charges) : null, externalRef: cbData.TransactionId ?? null });
+      res.status(200).json({ message: 'Callback processed successfully' });
+      return;
+    }
+
     // Process the callback
     await processHubtelCallback(req.body);
 

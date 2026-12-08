@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { authenticateAdmin, requireAnyPermission, requireSuperAdmin } from '../middleware/auth';
 import { PERMISSIONS } from '../constants/permissions';
-import { getFunding, getPayable, getPayoutSettings, hubtelPayoutCallback, postHubtelTest, postSend, putPayoutSettings } from '../controllers/commissionPayoutController';
+import { getFunding, getPayable, getPayoutSettings, hubtelPayoutCallback, postSend, putPayoutSettings } from '../controllers/commissionPayoutController';
 
 const router = Router();
 
@@ -11,7 +11,6 @@ router.post('/hubtel/callback', hubtelPayoutCallback as any);
 router.use(authenticateAdmin);
 router.get('/settings', requireSuperAdmin, getPayoutSettings);
 router.put('/settings', requireSuperAdmin, putPayoutSettings);
-router.post('/hubtel/test', requireSuperAdmin, postHubtelTest);
 // Seeing who would be paid is open to those who run the months; sending is super admins only.
 router.get('/funding/:month', requireAnyPermission(PERMISSIONS.MANAGE_AGENT_LEDGER, PERMISSIONS.MANAGE_COMMISSION_SETTINGS), getFunding);
 router.get('/:kind/:month', requireAnyPermission(PERMISSIONS.MANAGE_AGENT_LEDGER, PERMISSIONS.MANAGE_COMMISSION_SETTINGS), getPayable);

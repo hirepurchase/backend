@@ -10,7 +10,6 @@ import {
   gatewayBlock,
   HUBTEL_CALLBACK_IPS,
   handleHubtelPayoutCallback,
-  hubtelTestSend,
   listPayable,
   sendPayouts,
   setPayoutGateway,
@@ -101,20 +100,13 @@ export async function hubtelPayoutCallback(req: AuthenticatedRequest, res: Respo
       tokenTrusted: isWebhookTokenConfigured(),
       fromHubtelIp: HUBTEL_CALLBACK_IPS.includes(ip),
     });
-    if (!handled) console.info('Hubtel payout callback for an unknown reference (a test payment?)', cb.reference, cb.code, ip);
+    if (!handled) {
+      const { isPayoutTestRef, recordGatewayTestNotification } = await import('../services/gatewayTests');
+      if (isPayoutTestRef(cb.reference)) {
+        await recordGatewayTestNotification(cb.reference, 'callback', { state: cb.state === 'PENDING' ? 'PENDING' : cb.state, message: cb.message, code: cb.code, fee: cb.fee, externalRef: cb.externalRef });
+      } else console.info('Hubtel payout callback for an unknown reference', cb.reference, cb.code);
+    }
   } catch (e) {
     console.error('Hubtel payout callback error:', e);
   }
-}
-
-// POST /commission-payouts/hubtel/test { phone, network, password } — super admins; GHS 1 to prove Send Money works.
-export async function postHubtelTest(req: AuthenticatedRequest, res: Response) {
-  try {
-    const admin = me(req);
-    const password = String(req.body?.password || '');
-    if (!password) throw new PayoutError('Enter your password to confirm.');
-    const user = await prisma.adminUser.findUnique({ where: { id: admin.id }, select: { password: true } });
-    if (!user || !(await bcrypt.compare(password, user.password))) throw new PayoutError('Password is incorrect.', 400);
-    res.json(await hubtelTestSend({ adminId: admin.id, phone: String(req.body?.phone || ''), network: String(req.body?.network || '') }));
-  } catch (e) { fail(res, e); }
 }

@@ -177,6 +177,12 @@ export async function handlePaystackWebhook(req: Request & { rawBody?: Buffer },
       return;
     }
     if (event.startsWith('transfer.') && reference) {
+      const tests = await import('../services/gatewayTests');
+      if (tests.isPayoutTestRef(reference)) {
+        const state = event === 'transfer.success' ? 'SUCCESS' : event === 'transfer.reversed' ? 'REVERSED' : event === 'transfer.failed' ? 'FAILED' : 'PENDING';
+        await tests.recordGatewayTestNotification(reference, 'webhook', { state, message: `Paystack ${event}${data.reason ? `: ${data.reason}` : ''}`, externalRef: data.transfer_code ?? null });
+        return;
+      }
       const { handlePaystackTransferEvent } = await import('../services/payouts/commissionPayouts');
       const found = await handlePaystackTransferEvent(reference);
       console.log(`[Paystack] ${event} ${reference} → ${found ? 'commission payout' : 'unknown transfer'}`);

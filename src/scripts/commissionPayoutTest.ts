@@ -39,9 +39,11 @@ const hub = {
   sends: [] as any[],
   status: new Map<string, string>(), // by ClientReference: transactionStatus
   statusCalls: [] as string[],
+  collects: [] as any[],
+  collectStatus: new Map<string, string>(),
 };
 function fakeHubtel(req: http.IncomingMessage, res: http.ServerResponse, u: URL, data: any, send: (c: number, j: unknown) => void): boolean {
-  if (!u.pathname.startsWith('/api/merchants/')) return false;
+  if (!u.pathname.startsWith('/api/merchants/') && !u.pathname.startsWith('/rmp/')) return false;
   if (req.headers.authorization !== `Basic ${Buffer.from('hk:hs').toString('base64')}`) { send(401, { Message: 'Unauthorized' }); return true; }
   if (u.pathname === '/api/merchants/11691/send/mobilemoney' && req.method === 'POST') {
     hub.sends.push(data);
@@ -51,6 +53,18 @@ function fakeHubtel(req: http.IncomingMessage, res: http.ServerResponse, u: URL,
     if (plan === 'fail2001') { send(200, { ResponseCode: '2001', Data: { ClientReference: data.ClientReference, Description: 'Invalid number' } }); return true; }
     hub.status.set(data.ClientReference, plan === 'done' ? 'success' : 'pending');
     send(200, { ResponseCode: plan === 'done' ? '0000' : '0001', Data: { TransactionId: `HTX${hub.sends.length}`, ClientReference: data.ClientReference, Description: 'Transaction pending. Expect callback request for final state', Amount: data.Amount, Charges: 0.5, AmountDebited: data.Amount + 0.5 } });
+    return true;
+  }
+  if (u.pathname === '/rmp/receive' && req.method === 'POST') {
+    hub.collects.push(data);
+    hub.collectStatus.set(data.ClientReference, 'Unpaid');
+    send(200, { ResponseCode: '0001', Message: 'Transaction pending', Data: { TransactionId: 'RCV1', ClientReference: data.ClientReference } });
+    return true;
+  }
+  if (u.pathname === '/rmp/status') {
+    const st = hub.collectStatus.get(u.searchParams.get('clientReference') || '');
+    if (!st) { send(404, { responseCode: '404', message: 'Not found' }); return true; }
+    send(200, { responseCode: '0000', message: 'Successful', data: { status: st, charges: 0.02, transactionId: 'RCV1' } });
     return true;
   }
   if (u.pathname === '/api/merchants/11691/transactions/status') {
@@ -106,6 +120,9 @@ async function main() {
   process.env.PAYSTACK_BASE_URL = base;
   process.env.HUBTEL_SEND_MONEY_URL = `${base}/api/merchants/11691/send/mobilemoney`;
   process.env.HUBTEL_SEND_MONEY_STATUS_URL = `${base}/api/merchants/11691/transactions/status?clientReference={ref}`;
+  process.env.HUBTEL_RECEIVE_MONEY_URL = `${base}/rmp/receive`;
+  process.env.HUBTEL_TRANSACTION_STATUS_URL = `${base}/rmp/status`;
+  process.env.HUBTEL_POS_SALES_ID = 'POS1';
   const { default: prisma } = require('../config/database');
   const db = prisma as any;
   const svc = require('../services/payouts/commissionPayouts');
@@ -432,16 +449,56 @@ async function main() {
     await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '2001', Data: { ClientReference: t.reference } }), { tokenTrusted: true, fromHubtelIp: true });
     assert.equal((await htr('HOk')).status, 'SUCCESS');
   });
-  await check('test send: GHS 1, short reference, recorded in the audit trail only', async () => {
+  // ── Payment test page ─────────────────────────────────────────────────────
+  console.log('\nPayment test page');
+  const gt = require('../services/gatewayTests');
+  await check('Hubtel payout test: short reference, sent once, callback recorded; no commission touched', async () => {
     const before = await db.commissionTransfer.count();
-    const r = await svc.hubtelTestSend({ adminId: boss.id, phone: '024 110 0099', network: 'MTN' });
-    assert.equal(r.amount, 1);
+    const r = await gt.startGatewayTest({ adminId: boss.id, kind: 'PAYOUT', gateway: 'HUBTEL', amount: 1, phone: '024 110 0099', network: 'MTN' });
     assert.equal(r.state, 'PENDING');
     assert.equal(r.code, '0001');
-    assert.match(r.reference, /^cmt\d{4}[0-9a-f]{24}$/);
+    assert.ok(gt.isPayoutTestRef(r.reference), r.reference);
+    assert.equal(hub.sends.filter((x) => x.ClientReference === r.reference).length, 1);
     assert.equal(await db.commissionTransfer.count(), before);
-    assert.equal(await db.auditLog.count({ where: { action: 'HUBTEL_PAYOUT_TEST', entityId: r.reference } }), 1);
-    await assert.rejects(svc.hubtelTestSend({ adminId: boss.id, phone: '12345', network: 'MTN' }), /10-digit/);
+    assert.equal(await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '0000', Data: { ClientReference: r.reference } }), { tokenTrusted: true, fromHubtelIp: false }), false);
+    await gt.recordGatewayTestNotification(r.reference, 'callback', { state: 'SUCCESS', code: '0000' });
+    const t = await gt.getGatewayTest(r.reference);
+    assert.equal(t.state, 'SUCCESS');
+    assert.equal(t.notified, true);
+  });
+  await check('Hubtel payout test runs before payouts are switched on; status check reads transactionStatus', async () => {
+    process.env.HUBTEL_PAYOUTS_ENABLED = 'false';
+    const r = await gt.startGatewayTest({ adminId: boss.id, kind: 'PAYOUT', gateway: 'HUBTEL', amount: 2, phone: '0241100098', network: 'MTN' });
+    process.env.HUBTEL_PAYOUTS_ENABLED = 'true';
+    hub.status.set(r.reference, 'success');
+    const t = await gt.checkGatewayTest(r.reference, boss.id);
+    assert.equal(t.state, 'SUCCESS');
+  });
+  await check('Paystack payout test: recipient made, transfer sent, webhook-style result kept', async () => {
+    fake.plan.set('0241100097', 'pending');
+    const r = await gt.startGatewayTest({ adminId: boss.id, kind: 'PAYOUT', gateway: 'PAYSTACK', amount: 1.5, phone: '0241100097', network: 'MTN' });
+    assert.equal(r.state, 'PENDING');
+    assert.equal(fake.transfers.find((x) => x.reference === r.reference).amount, 150);
+    fake.verify.set(r.reference, { status: 'success', amount: 150 });
+    assert.equal((await gt.checkGatewayTest(r.reference, boss.id)).state, 'SUCCESS');
+  });
+  await check('Hubtel collect test: prompt sent, status Paid read as success, never credited', async () => {
+    const payments = await db.paymentTransaction.count();
+    const r = await gt.startGatewayTest({ adminId: boss.id, kind: 'COLLECT', gateway: 'HUBTEL', amount: 0.5, phone: '0241100096', network: 'MTN' });
+    assert.equal(r.state, 'PENDING');
+    assert.ok(gt.isHubtelCollectTestRef(r.reference));
+    assert.equal(hub.collects[hub.collects.length - 1].ClientReference, r.reference);
+    assert.equal((await gt.checkGatewayTest(r.reference, boss.id)).state, 'PENDING');
+    hub.collectStatus.set(r.reference, 'Paid');
+    assert.equal((await gt.checkGatewayTest(r.reference, boss.id)).state, 'SUCCESS');
+    assert.equal(await db.paymentTransaction.count(), payments);
+  });
+  await check('test page refuses bad input and Paystack collect (has its own tab)', async () => {
+    await assert.rejects(gt.startGatewayTest({ adminId: boss.id, kind: 'PAYOUT', gateway: 'HUBTEL', amount: 1, phone: '12345', network: 'MTN' }), /10-digit/);
+    await assert.rejects(gt.startGatewayTest({ adminId: boss.id, kind: 'PAYOUT', gateway: 'HUBTEL', amount: 50, phone: '0241100095', network: 'MTN' }), /between/);
+    await assert.rejects(gt.startGatewayTest({ adminId: boss.id, kind: 'COLLECT', gateway: 'PAYSTACK', amount: 1, phone: '0241100095', network: 'MTN' }), /collect tab/);
+    const list = await gt.listGatewayTests();
+    assert.ok(list.length >= 4);
   });
   await svc.setPayoutGateway('PAYSTACK', boss.id);
   process.env.HUBTEL_PAYOUTS_ENABLED = 'false';

@@ -33,6 +33,11 @@ export function isHubtelPayoutReady(): boolean {
 
 export function hubtelPayoutBlockReason(): string | null {
   if (process.env.HUBTEL_PAYOUTS_ENABLED !== 'true') return 'Hubtel payouts are not switched on on the server (HUBTEL_PAYOUTS_ENABLED).';
+  return hubtelSendMoneySetupBlock();
+}
+
+/** What is missing to call Send Money at all (a test may run before payouts are switched on). */
+export function hubtelSendMoneySetupBlock(): string | null {
   if (!depositId()) return 'No Hubtel Disbursement Account Number is set on the server (HUBTEL_DISBURSEMENT_ACCOUNT).';
   if (!process.env.HUBTEL_PAYOUT_CALLBACK_URL) return 'No Hubtel payout callback address is set on the server (HUBTEL_PAYOUT_CALLBACK_URL).';
   if (!process.env.HUBTEL_API_KEY || !process.env.HUBTEL_API_SECRET) return 'Hubtel API keys are not set on the server.';
