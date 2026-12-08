@@ -31,6 +31,7 @@ const fake = {
   verify: new Map<string, { status: string; amount: number }>(), // by reference
   transfers: [] as any[],
   recipients: [] as any[],
+  badRecipients: new Set<string>(),
 };
 // ── fake Hubtel Send Money ──────────────────────────────────────────────────
 type HPlan = 'accepted' | 'done' | 'forbidden' | 'noanswer' | 'fail2001';
@@ -91,6 +92,7 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/bank') return send(200, { status: true, data: [{ name: 'MTN', code: 'MTN' }, { name: 'Telecel Ghana', code: 'VOD' }, { name: 'AirtelTigo', code: 'ATL' }] });
     if (u.pathname === '/balance') return send(200, { status: true, data: [{ currency: 'GHS', balance: fake.balancePesewas }] });
     if (u.pathname === '/transferrecipient' && req.method === 'POST') {
+      if (fake.badRecipients.has(data.account_number)) return send(400, { status: false, message: 'Account number is invalid' });
       fake.recipients.push(data);
       return send(201, { status: true, data: { recipient_code: `RCP_${data.account_number}_${fake.recipients.length}` } });
     }
@@ -307,7 +309,7 @@ async function main() {
     const LM = '2031-02';
     const oldP = await db.clusterScorecardPeriod.findUnique({ where: { month: LM } });
     if (oldP) { await db.clusterPayout.deleteMany({ where: { periodId: oldP.id } }); await db.clusterScorecardLine.deleteMany({ where: { periodId: oldP.id } }); await db.clusterScorecardPeriod.delete({ where: { id: oldP.id } }); }
-    const p2 = await db.clusterScorecardPeriod.create({ data: { month: LM, status: 'APPROVED', rulesSnapshot: {}, closedById: boss.id } });
+    const p2 = await db.clusterScorecardPeriod.create({ data: { month: LM, status: 'APPROVED', rulesSnapshot: { indicators: [], settings: { effectiveMonth: '2031-01', depositRemitDays: 3 } }, closedById: boss.id } });
     const cp = await db.clusterPayout.create({ data: { periodId: p2.id, clusterAgentId: pend.id, total: 480 } });
     const r = await svc.sendPayouts({ kind: 'CLUSTER_LEADER', month: LM, adminId: boss.id, items: [{ payoutId: cp.id }] });
     assert.equal(r.queued, 1);
@@ -318,8 +320,82 @@ async function main() {
     assert.equal(row.status, 'PAID');
     assert.match(row.reference, /^PAYSTACK/);
   });
+  // ── Review fixes ──────────────────────────────────────────────────────────
+  console.log('\nSafety fixes');
+  const extra = async (first: string, number: string, amt: number) => {
+    const u = await person(first, { number, network: 'MTN', name: `${first} Test`, check: 'MATCHED' });
+    payoutFor[u.id] = await db.agentCompletionPayout.create({ data: { periodId: period.id, agentId: u.id, completedToDate: 10, qualified: true, count: 1, rate: 20, total: amt, contracts: [] } });
+    return u;
+  };
+  const late = await extra('Late', '0241000201', 40);
+  const recip = await extra('Recip', '0241000202', 40);
+  const hand = await extra('Hand', '0241000203', 40);
+  await check('a payment marked failed that later succeeds (webhook) is recorded as paid', async () => {
+    const row = await db.commissionTransfer.create({ data: { kind: 'AGENT_COMPLETION', month: MONTH, payoutId: pay(late), recipientId: late.id, amount: 40, gateway: 'PAYSTACK', phone: '0241000201', network: 'MTN', reference: `cma3101${require('crypto').randomBytes(12).toString('hex')}`, status: 'FAILED', failureReason: 'Paystack did not receive the payment', initiatedById: boss.id } });
+    fake.verify.set(row.reference, { status: 'success', amount: 4000 });
+    await svc.handlePaystackTransferEvent(row.reference);
+    assert.equal((await db.commissionTransfer.findUnique({ where: { id: row.id } })).status, 'SUCCESS');
+    assert.equal((await payoutRow(late)).status, 'PAID');
+  });
+  await check('before resending, an earlier failed payment is checked again: late success means nothing new is sent', async () => {
+    await db.agentCompletionPayout.update({ where: { id: pay(late) }, data: { status: 'PENDING', paidAt: null, reference: null } });
+    const old = await db.commissionTransfer.findFirst({ where: { payoutId: pay(late) } });
+    await db.commissionTransfer.update({ where: { id: old.id }, data: { status: 'FAILED' } });
+    const sent = fake.transfers.length;
+    const r = await svc.sendPayouts({ kind: 'AGENT_COMPLETION', month: MONTH, adminId: boss.id, items: [{ payoutId: pay(late) }] });
+    assert.equal(r.queued, 0);
+    assert.deepEqual(r.skipped.map((x: any) => x.reason), ['Already paid']);
+    assert.equal(fake.transfers.length, sent);
+    assert.equal((await payoutRow(late)).status, 'PAID');
+  });
+  await check('a failed one still in progress at the gateway is reopened, not resent', async () => {
+    const old = await db.commissionTransfer.findFirst({ where: { payoutId: pay(late) } });
+    await db.commissionTransfer.update({ where: { id: old.id }, data: { status: 'FAILED' } });
+    await db.agentCompletionPayout.update({ where: { id: pay(late) }, data: { status: 'PENDING', paidAt: null, reference: null } });
+    fake.verify.set(old.reference, { status: 'pending', amount: 4000 });
+    const r = await svc.sendPayouts({ kind: 'AGENT_COMPLETION', month: MONTH, adminId: boss.id, items: [{ payoutId: pay(late) }] });
+    assert.equal(r.queued, 0);
+    assert.deepEqual(r.skipped.map((x: any) => x.reason), ['Payment already in progress']);
+    assert.equal((await db.commissionTransfer.findUnique({ where: { id: old.id } })).status, 'PENDING');
+  });
+  await check('Paystack refuses the wallet as a recipient: failed at once with its reason', async () => {
+    fake.badRecipients.add('0241000202');
+    await svc.sendPayouts({ kind: 'AGENT_COMPLETION', month: MONTH, adminId: boss.id, items: [{ payoutId: pay(recip) }] });
+    await settle();
+    const t = await transferOf(recip);
+    assert.equal(t.status, 'FAILED');
+    assert.match(t.failureReason, /invalid/i);
+  });
+  await check('marked paid by hand after queueing: nothing is sent', async () => {
+    const t = await db.commissionTransfer.create({ data: { kind: 'AGENT_COMPLETION', month: MONTH, payoutId: pay(hand), recipientId: hand.id, amount: 40, gateway: 'PAYSTACK', phone: '0241000203', network: 'MTN', reference: `cma3101${require('crypto').randomBytes(12).toString('hex')}`, status: 'QUEUED', initiatedById: boss.id } });
+    await db.agentCompletionPayout.update({ where: { id: pay(hand) }, data: { status: 'PAID', paidAt: new Date(), reference: 'CASH' } });
+    const sent = fake.transfers.length;
+    await svc.processTransfers([t.id]);
+    assert.equal(fake.transfers.length, sent);
+    const after = await db.commissionTransfer.findUnique({ where: { id: t.id } });
+    assert.equal(after.status, 'FAILED');
+    assert.match(after.failureReason, /Already marked as paid/);
+  });
+  await check('a result recorded twice changes things once (one audit entry)', async () => {
+    const t = await transferOf(pend);
+    const n = await db.auditLog.count({ where: { entityId: t.id, action: 'COMMISSION_PAYOUT_SENT' } });
+    fake.verify.set(t.reference, { status: 'success', amount: 22000 });
+    await Promise.all([svc.handlePaystackTransferEvent(t.reference), svc.handlePaystackTransferEvent(t.reference)]);
+    assert.equal(await db.auditLog.count({ where: { entityId: t.id, action: 'COMMISSION_PAYOUT_SENT' } }), n);
+  });
+  await check('funding report: earlier months leave out payments already on their way', async () => {
+    const { fundingReport } = require('../services/payouts/fundingReport');
+    const r = await fundingReport('2031-06');
+    const jan = r.earlier.find((e: any) => e.kind === 'AGENT_COMPLETION' && e.month === MONTH);
+    const owed = await db.agentCompletionPayout.findMany({ where: { periodId: period.id, status: { not: 'PAID' }, total: { gt: 0 } }, select: { id: true, total: true } });
+    const moving = new Set((await db.commissionTransfer.findMany({ where: { payoutId: { in: owed.map((o: any) => o.id) }, status: { in: ['QUEUED', 'SENDING', 'PENDING'] } } })).map((t: any) => t.payoutId));
+    assert.ok(moving.size >= 1, 'a payment in progress exists');
+    const expected = owed.filter((o: any) => !moving.has(o.id)).reduce((s: number, o: any) => s + o.total, 0);
+    assert.equal(jan ? jan.amount : 0, Math.round(expected * 100) / 100);
+  });
+
   await check('references are 36 characters or fewer, letters and digits only', async () => {
-    const refs = (await db.commissionTransfer.findMany({ where: { month: MONTH }, select: { reference: true } })).map((r: any) => r.reference).filter((r: string) => !r.startsWith('comm-test-'));
+    const refs = (await db.commissionTransfer.findMany({ where: { month: MONTH, initiatedById: boss.id }, select: { reference: true } })).map((r: any) => r.reference).filter((r: string) => !r.startsWith('comm-test-'));
     assert.ok(refs.length >= 5);
     for (const r of refs) { assert.ok(r.length <= 36, r); assert.match(r, /^cma3101[0-9a-f]{24}$/); }
   });
@@ -431,10 +507,20 @@ async function main() {
     assert.equal((await htr('HQuiet')).status, 'PENDING');
     assert.equal((await hrow('HQuiet')).status, 'PENDING');
   });
-  await check('success callback from Hubtel’s IP (no token) marks it paid', async () => {
+  await check('a "success" claiming to come from Hubtel’s IP (no token) is not believed on its own', async () => {
     const t = await htr('HIp');
     await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '0000', Data: { ClientReference: t.reference, TransactionId: 'HTX-IP' } }), { tokenTrusted: false, fromHubtelIp: true });
-    assert.equal((await hrow('HIp')).status, 'PAID');
+    assert.equal((await hrow('HIp')).status, 'PENDING', 'Hubtel still says pending');
+    hub.status.set(t.reference, 'success');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '0000', Data: { ClientReference: t.reference } }), { tokenTrusted: false });
+    assert.equal((await hrow('HIp')).status, 'PAID', 'confirmed by the status check');
+  });
+  await check('Hubtel reverses a paid one: the payout is owed again', async () => {
+    const t = await htr('HIp');
+    hub.status.set(t.reference, 'reversed');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '2001', Data: { ClientReference: t.reference, Description: 'Reversed' } }), { tokenTrusted: true });
+    assert.equal((await htr('HIp')).status, 'REVERSED');
+    assert.equal((await hrow('HIp')).status, 'PENDING');
   });
   await check('still unknown after 24 hours: failed with "check the Hubtel dashboard"', async () => {
     const t = await htr('HQuiet');

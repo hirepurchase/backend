@@ -8,7 +8,6 @@ import {
   PayoutError,
   getPayoutGateway,
   gatewayBlock,
-  HUBTEL_CALLBACK_IPS,
   handleHubtelPayoutCallback,
   listPayable,
   sendPayouts,
@@ -78,12 +77,6 @@ export async function putPayoutSettings(req: AuthenticatedRequest, res: Response
   } catch (e) { fail(res, e); }
 }
 
-/** The caller's address: the first x-forwarded-for hop (App Platform is behind a proxy). */
-function callerIp(req: AuthenticatedRequest): string {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return (fwd || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-}
-
 // POST /commission-payouts/hubtel/callback — no login. See handleHubtelPayoutCallback for what is trusted.
 export async function hubtelPayoutCallback(req: AuthenticatedRequest, res: Response) {
   try {
@@ -95,11 +88,8 @@ export async function hubtelPayoutCallback(req: AuthenticatedRequest, res: Respo
     res.status(200).json({ received: true });
     const cb = parseHubtelPayoutCallback(req.body);
     if (!cb.reference) return;
-    const ip = callerIp(req);
-    const handled = await handleHubtelPayoutCallback({ ...cb, reference: cb.reference }, {
-      tokenTrusted: isWebhookTokenConfigured(),
-      fromHubtelIp: HUBTEL_CALLBACK_IPS.includes(ip),
-    });
+    // Trusted only with our shared token; otherwise Hubtel's status check decides.
+    const handled = await handleHubtelPayoutCallback({ ...cb, reference: cb.reference }, { tokenTrusted: isWebhookTokenConfigured() });
     if (!handled) {
       const { isPayoutTestRef, recordGatewayTestNotification } = await import('../services/gatewayTests');
       if (isPayoutTestRef(cb.reference)) {

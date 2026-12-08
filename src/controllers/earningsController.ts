@@ -26,7 +26,7 @@ export async function getMyEarnings(req: AuthenticatedRequest, res: Response): P
       db.agentDepositLedger.findMany({ where: { agentId: me.id, status: { not: 'CANCELLED' }, createdAt: { gte: yearStart < sixMonthsAgo ? yearStart : sixMonthsAgo } }, select: { createdAt: true, commissionAmount: true } }),
       db.agentDepositLedger.aggregate({ where: { agentId: me.id, status: { not: 'CANCELLED' } }, _count: { _all: true }, _sum: { commissionAmount: true } }),
       db.agentDepositLedger.aggregate({ where: { agentId: me.id, status: 'PENDING', outstandingBalance: { gt: 0 } }, _count: { _all: true }, _sum: { outstandingBalance: true } }),
-      db.commissionTransfer.findMany({ where: { recipientId: me.id, status: { in: ['QUEUED', 'SENDING', 'PENDING'] } }, select: { amount: true } }),
+      db.commissionTransfer.findMany({ where: { recipientId: me.id, status: { in: ['QUEUED', 'SENDING', 'PENDING'] } }, select: { amount: true, kind: true, payoutId: true } }),
     ]);
 
     const sum = (rows: any[]) => round2(rows.reduce((s, r) => s + (r.commissionAmount || 0), 0));
@@ -40,9 +40,9 @@ export async function getMyEarnings(req: AuthenticatedRequest, res: Response): P
     }
 
     // Monthly pay, by the month it was earned for.
-    const completionRows = await db.agentCompletionPayout.findMany({ where: { agentId: me.id, total: { gt: 0 } }, select: { periodId: true, total: true, count: true, carriedOver: true, status: true, paidAt: true, reference: true } });
+    const completionRows = await db.agentCompletionPayout.findMany({ where: { agentId: me.id, total: { gt: 0 } }, select: { id: true, periodId: true, total: true, count: true, carriedOver: true, status: true, paidAt: true, reference: true } });
     const leaderRows = me.role === 'CLUSTER_AGENT'
-      ? await db.clusterPayout.findMany({ where: { clusterAgentId: me.id, total: { gt: 0 } }, select: { periodId: true, total: true, status: true, paidAt: true, reference: true } })
+      ? await db.clusterPayout.findMany({ where: { clusterAgentId: me.id, total: { gt: 0 } }, select: { id: true, periodId: true, total: true, status: true, paidAt: true, reference: true } })
       : [];
     const [cPeriods, lPeriods] = await Promise.all([
       db.agentCompletionPayPeriod.findMany({ where: { id: { in: completionRows.map((r: any) => r.periodId) } }, select: { id: true, month: true, status: true } }),
@@ -51,8 +51,8 @@ export async function getMyEarnings(req: AuthenticatedRequest, res: Response): P
     const cBy = new Map(cPeriods.map((p: any) => [p.id, p]));
     const lBy = new Map(lPeriods.map((p: any) => [p.id, p]));
     const payouts = [
-      ...completionRows.map((r: any) => ({ kind: 'COMPLETION' as const, month: (cBy.get(r.periodId) as any)?.month, approved: (cBy.get(r.periodId) as any)?.status === 'APPROVED', amount: r.total, count: r.count, carriedOver: r.carriedOver ?? 0, status: r.status, paidAt: r.paidAt, reference: r.reference })),
-      ...leaderRows.map((r: any) => ({ kind: 'LEADER' as const, month: (lBy.get(r.periodId) as any)?.month, approved: (lBy.get(r.periodId) as any)?.status === 'APPROVED', amount: r.total, count: null, carriedOver: 0, status: r.status, paidAt: r.paidAt, reference: r.reference })),
+      ...completionRows.map((r: any) => ({ id: r.id, kind: 'COMPLETION' as const, month: (cBy.get(r.periodId) as any)?.month, approved: (cBy.get(r.periodId) as any)?.status === 'APPROVED', amount: r.total, count: r.count, carriedOver: r.carriedOver ?? 0, status: r.status, paidAt: r.paidAt, reference: r.reference })),
+      ...leaderRows.map((r: any) => ({ id: r.id, kind: 'LEADER' as const, month: (lBy.get(r.periodId) as any)?.month, approved: (lBy.get(r.periodId) as any)?.status === 'APPROVED', amount: r.total, count: null, carriedOver: 0, status: r.status, paidAt: r.paidAt, reference: r.reference })),
     ].filter((p) => p.month).sort((a, b) => b.month.localeCompare(a.month));
     for (const p of payouts) {
       const row = months.find((m) => m.month === p.month);
@@ -63,7 +63,9 @@ export async function getMyEarnings(req: AuthenticatedRequest, res: Response): P
     }
     const paidThisYear = round2(payouts.filter((p) => p.status === 'PAID' && p.paidAt && new Date(p.paidAt) >= yearStart).reduce((s, p) => s + p.amount, 0));
     const waitingApproval = round2(payouts.filter((p) => p.status !== 'PAID' && !p.approved).reduce((s, p) => s + p.amount, 0));
-    const approvedUnpaid = round2(payouts.filter((p) => p.status !== 'PAID' && p.approved).reduce((s, p) => s + p.amount, 0));
+    // Approved and not yet sent; anything already on its way is counted in onTheWay instead.
+    const moving = new Set(recent.map((t: any) => `${t.kind === 'AGENT_COMPLETION' ? 'COMPLETION' : 'LEADER'}:${t.payoutId}`));
+    const approvedUnpaid = round2(payouts.filter((p) => p.status !== 'PAID' && p.approved && !moving.has(`${p.kind}:${p.id}`)).reduce((s, p) => s + p.amount, 0));
 
     // Leader pay so far this month (live, not yet owed).
     let leaderThisMonth: { month: string; total: number; lines: Array<{ label: string; count: number; payout: number }> } | null = null;

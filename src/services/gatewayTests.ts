@@ -116,7 +116,12 @@ export async function checkGatewayTest(reference: string, adminId: string) {
   let r: { state: TestState; message: string; code?: string | null; fee?: number | null; externalRef?: string | null };
   try {
     if (t.kind === 'COLLECT') {
-      const body: any = await checkHubtelPaymentStatus(reference).catch(() => null);
+      let body: any = null;
+      try {
+        body = await checkHubtelPaymentStatus(reference);
+      } catch (err: any) {
+        if (!err?.notFound) throw Object.assign(new Error(err?.message || 'Hubtel status check failed'), { response: { status: err?.status } });
+      }
       if (!body) r = { state: 'PENDING', message: 'Hubtel does not have it yet (not approved, or still processing).' };
       else {
         const raw = String(body.data?.status || body.Data?.Status || body.data?.Status || '').toUpperCase();
@@ -138,7 +143,7 @@ export async function checkGatewayTest(reference: string, adminId: string) {
     }
   } catch (err: any) {
     const status = err?.response?.status;
-    r = { state: 'UNKNOWN', message: status === 403 ? 'Hubtel refused this server’s address (403): ask Hubtel to whitelist the server IP for the status check.' : `Could not check: ${err?.message || err}` };
+    r = { state: 'UNKNOWN', message: status === 403 ? 'Hubtel refused this server’s address (403): ask Hubtel to whitelist the server IP for the status check.' : status === 401 ? 'Hubtel did not accept the API keys (401).' : `Could not check${status ? ` (HTTP ${status})` : ''}: ${err?.message || err}` };
   }
   await keep(reference, 'status check', r, adminId);
   return getGatewayTest(reference);

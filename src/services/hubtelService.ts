@@ -497,7 +497,10 @@ export async function checkHubtelPaymentStatus(clientReference: string): Promise
     const notFound = error.response?.status === 404 || String(error.response?.data?.responseCode) === '404';
     if (notFound) console.log(`Hubtel status: ${clientReference} not found yet`);
     else console.error('Hubtel Status Check error:', error.response?.data || error.message);
-    throw new Error('Failed to check payment status');
+    const e: any = new Error('Failed to check payment status');
+    e.status = error.response?.status ?? null;
+    e.notFound = notFound;
+    throw e;
   }
 }
 

@@ -144,8 +144,15 @@ export async function fundingReport(month: string): Promise<FundingReport> {
   ] as const) {
     const periods = await db[periodModel].findMany({ where: { status: 'APPROVED', month: { lt: month } }, select: { id: true, month: true }, orderBy: { month: 'asc' } });
     for (const p of periods) {
-      const agg = await db[payoutModel].aggregate({ where: { periodId: p.id, status: { not: 'PAID' }, total: { gt: 0 } }, _count: { _all: true }, _sum: { total: true } });
-      if (agg._count._all) earlier.push({ kind, label: LABEL[kind], month: p.month, people: agg._count._all, amount: round2(agg._sum.total ?? 0) });
+      const owed = await db[payoutModel].findMany({ where: { periodId: p.id, status: { not: 'PAID' }, total: { gt: 0 } }, select: { id: true, total: true } });
+      if (!owed.length) continue;
+      // Payments already on their way have left (or are leaving) the account: not needed again.
+      const moving = new Set((await db.commissionTransfer.findMany({
+        where: { kind, payoutId: { in: owed.map((o: any) => o.id) }, status: { in: IN_PROGRESS } },
+        select: { payoutId: true },
+      })).map((t: any) => t.payoutId));
+      const still = owed.filter((o: any) => !moving.has(o.id));
+      if (still.length) earlier.push({ kind, label: LABEL[kind], month: p.month, people: still.length, amount: round2(still.reduce((s: number, o: any) => s + o.total, 0)) });
     }
   }
 

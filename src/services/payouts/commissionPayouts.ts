@@ -115,22 +115,21 @@ export async function listPayable(kindValue: string, month: string) {
   const gateway = await getPayoutGateway();
   const base = { kind, month, gateway, gatewayBlock: gatewayBlock(gateway), approved: period?.status === 'APPROVED' };
   if (!period) return { ...base, lines: [] as PayableLine[], balance: null, total: 0 };
-  let payouts = await db[k.payout].findMany({ where: { periodId: period.id, total: { gt: 0 } } });
+  const payouts = await db[k.payout].findMany({ where: { periodId: period.id, total: { gt: 0 } } });
   const people = await db.adminUser.findMany({
     where: { id: { in: payouts.map((p: any) => p[k.person]) } },
     select: { id: true, firstName: true, lastName: true, payoutMomoNumber: true, payoutMomoNetwork: true, payoutMomoName: true, payoutMomoCheck: true },
   });
   const byId = new Map(people.map((p: any) => [p.id, p]));
-  // While someone watches the list, ask the gateway about anything waiting more
-  // than 20 seconds, so it updates even if a notification never arrives.
+  // While someone watches the list, ask the gateway (in the background, at most
+  // once every 30 seconds per payment) about anything still waiting, so the
+  // list moves on even if a notification never arrives. The answer shows on
+  // the next refresh; the page never waits for the gateway.
   const waitingRows = await db.commissionTransfer.findMany({
     where: { kind, payoutId: { in: payouts.map((p: any) => p.id) }, status: { in: ['SENDING', 'PENDING'] }, updatedAt: { lt: new Date(Date.now() - 20_000) } },
     take: 20,
   });
-  for (const t of waitingRows) {
-    try { await recheck(t); } catch (err) { console.warn('Payout recheck failed', t.reference, (err as Error)?.message || err); }
-  }
-  if (waitingRows.length) payouts = await db[k.payout].findMany({ where: { periodId: period.id, total: { gt: 0 } } });
+  kickRechecks(waitingRows);
   const transfers = await db.commissionTransfer.findMany({ where: { kind, payoutId: { in: payouts.map((p: any) => p.id) } }, orderBy: { createdAt: 'desc' } });
   const latest = new Map<string, any>();
   for (const t of transfers) if (!latest.has(t.payoutId)) latest.set(t.payoutId, t);
@@ -184,6 +183,9 @@ export async function sendPayouts(params: {
   let total = 0;
   for (const item of params.items) {
     try {
+      // A payment marked failed may still have gone through (a late success):
+      // ask the gateway again before sending another one.
+      await reverifyFailed(kind, item.payoutId);
       const row = await db.$transaction(async (tx: any) => {
         await tx.$queryRawUnsafe(`SELECT id FROM "${k.table}" WHERE id = $1 FOR UPDATE`, item.payoutId);
         const p = await tx[k.payout].findUnique({ where: { id: item.payoutId } });
@@ -238,6 +240,28 @@ export async function sendPayouts(params: {
   return { queued: created.length, total, skipped, gateway };
 }
 
+const lastChecked = new Map<string, number>();
+let checking = false;
+
+/** Re-checks with the gateway in the background, one at a time, each payment at most every 30 seconds. */
+function kickRechecks(rows: any[]): void {
+  const now = Date.now();
+  const due = rows.filter((t) => now - (lastChecked.get(t.id) ?? 0) > 30_000);
+  if (!due.length || checking) return;
+  due.forEach((t) => lastChecked.set(t.id, now));
+  checking = true;
+  void (async () => {
+    try {
+      for (const t of due) {
+        try { await recheck(t); } catch (err) { console.warn('Payout recheck failed', t.reference, (err as Error)?.message || err); }
+      }
+    } finally {
+      checking = false;
+      if (lastChecked.size > 5000) lastChecked.clear();
+    }
+  })();
+}
+
 let running = false;
 const waiting = new Set<string>();
 
@@ -267,9 +291,21 @@ async function sendOne(id: string): Promise<void> {
   if (claimed.count === 0) return;
   const t = await db.commissionTransfer.findUnique({ where: { id } });
   const reason = `${KIND[t.kind as PayoutKind].label} ${monthLabel(t.month)}`;
+  const payout = await db[KIND[t.kind as PayoutKind].payout].findUnique({ where: { id: t.payoutId }, select: { status: true } });
+  if (!payout || payout.status === 'PAID') {
+    await finish(t, 'FAILED', 'Already marked as paid; nothing was sent.', null);
+    return;
+  }
   try {
     if (t.gateway === 'PAYSTACK') {
-      const recipient = await paystackRecipientFor(t);
+      let recipient: string;
+      try {
+        recipient = await paystackRecipientFor(t);
+      } catch (err: any) {
+        // No transfer was started, so it is safe to call it failed now, with Paystack's reason.
+        await finish(t, 'FAILED', String(err?.message || 'Paystack could not set up this wallet as a recipient').slice(0, 250), null);
+        return;
+      }
       const r = await paystack.initiateTransfer({ amount: t.amount, recipientCode: recipient, reference: t.reference, reason });
       if (r.state === 'OTP') {
         await finish(t, 'FAILED', 'Paystack is asking for a one-time code for transfers. Switch off "Confirm transfers with OTP" in the Paystack dashboard, then send again.', r.transferCode);
@@ -306,27 +342,45 @@ type Extra = { code?: string | null; fee?: number | null; via?: string };
 async function applyState(t: any, state: string, message: string, externalRef: string | null, extra?: Extra): Promise<void> {
   if (state === 'SUCCESS') return finish(t, 'SUCCESS', null, externalRef, extra);
   if (state === 'FAILED' || state === 'REVERSED') return finish(t, state, message || 'The gateway refused the payment', externalRef, extra);
-  await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING', externalRef: externalRef ?? t.externalRef, failureReason: null } });
+  await db.commissionTransfer.updateMany({ where: { id: t.id, status: { in: ['SENDING', 'PENDING'] } }, data: { status: 'PENDING', externalRef: externalRef ?? t.externalRef, failureReason: null } });
 }
 
 /** The end of a transfer. Success marks the payout paid; a reversal after success unmarks it. */
 async function finish(t: any, status: 'SUCCESS' | 'FAILED' | 'REVERSED', failureReason: string | null, externalRef: string | null, extra?: Extra): Promise<void> {
   const k = KIND[t.kind as PayoutKind];
   const was = t.status;
-  await db.$transaction(async (tx: any) => {
-    await tx.commissionTransfer.update({
-      where: { id: t.id },
+  // Only from the state we read: if another check got there first, it already
+  // recorded the result, and this one changes nothing.
+  const outcome = await db.$transaction(async (tx: any) => {
+    const moved = await tx.commissionTransfer.updateMany({
+      where: { id: t.id, status: was },
       data: { status, failureReason, externalRef: externalRef ?? t.externalRef, completedAt: new Date() },
     });
+    if (moved.count === 0) return 'STALE';
     if (status === 'SUCCESS') {
-      await tx[k.payout].updateMany({
+      const marked = await tx[k.payout].updateMany({
         where: { id: t.payoutId, status: { not: 'PAID' } },
         data: { status: 'PAID', paidAt: new Date(), paidById: t.initiatedById, reference: `${t.gateway} ${externalRef ?? t.reference}`.slice(0, 100) },
       });
+      if (marked.count === 0) return 'ALREADY_PAID';
     } else if (status === 'REVERSED' && was === 'SUCCESS') {
       await tx[k.payout].updateMany({ where: { id: t.payoutId }, data: { status: 'PENDING', paidAt: null, paidById: null, reference: null } });
     }
+    return 'OK';
   });
+  if (outcome === 'STALE') return;
+  if (outcome === 'ALREADY_PAID') {
+    // Money went out for a payout that was already paid (by hand, or by an
+    // earlier payment that later went through). Flag it loudly for follow-up.
+    console.error('COMMISSION PAID TWICE?', t.reference, t.kind, t.month, t.recipientId, t.amount);
+    await createAuditLog({
+      userId: t.initiatedById,
+      action: 'COMMISSION_PAYOUT_DUPLICATE',
+      entity: 'CommissionTransfer',
+      entityId: t.id,
+      newValues: { kind: t.kind, month: t.month, recipientId: t.recipientId, amount: t.amount, gateway: t.gateway, reference: t.reference, externalRef, note: 'This payment went through but the payout was already marked paid: the person may have been paid twice. Recover the extra amount.' },
+    });
+  }
   await createAuditLog({
     userId: t.initiatedById,
     action: status === 'SUCCESS' ? 'COMMISSION_PAYOUT_SENT' : status === 'REVERSED' ? 'COMMISSION_PAYOUT_REVERSED' : 'COMMISSION_PAYOUT_FAILED',
@@ -342,18 +396,18 @@ async function finish(t: any, status: 'SUCCESS' | 'FAILED' | 'REVERSED', failure
 export async function handlePaystackTransferEvent(reference: string): Promise<boolean> {
   const t = await db.commissionTransfer.findUnique({ where: { reference } });
   if (!t) return false;
-  await recheck(t);
+  // Re-checked with Paystack, including a transfer we had marked failed or paid
+  // (a late success or a reversal must still be recorded).
+  await recheck(t, { lateCheck: true });
   return true;
 }
 
 /**
  * Hubtel payout callback. Hubtel's callback is the main signal (their docs say
  * to status-check only when no callback came within 5 minutes).
- *  - trusted (our shared token matched): applied as reported;
- *  - from Hubtel's callback IP without a token: a success is applied; a failure
- *    is confirmed with the status check first, because a forged "failed" could
- *    lead to the person being paid a second time;
- *  - anything else: the status check decides.
+ *  - trusted (our shared token matched) on a payment still open: applied as reported;
+ *  - otherwise, or on a payment already marked failed or paid: the status check
+ *    decides. The caller's IP is not trusted: proxies let a client set it.
  */
 export async function handleHubtelPayoutCallback(cb: {
   reference: string;
@@ -362,25 +416,54 @@ export async function handleHubtelPayoutCallback(cb: {
   message: string;
   code: string | null;
   fee: number | null;
-}, source: { tokenTrusted: boolean; fromHubtelIp: boolean }): Promise<boolean> {
+}, source: { tokenTrusted: boolean; fromHubtelIp?: boolean }): Promise<boolean> {
   const t = await db.commissionTransfer.findUnique({ where: { reference: cb.reference } });
   if (!t) return false;
-  if (t.gateway !== 'HUBTEL' || ['SUCCESS', 'FAILED', 'REVERSED'].includes(t.status)) return true;
+  if (t.gateway !== 'HUBTEL' || t.status === 'REVERSED') return true;
+  if (t.status === 'SUCCESS' || t.status === 'FAILED') {
+    // Already decided: only a different outcome is worth a look (a late success
+    // on one marked failed, a reversal on one marked paid), and only Hubtel's
+    // own status check can change it.
+    if ((t.status === 'FAILED' && cb.state === 'SUCCESS') || (t.status === 'SUCCESS' && cb.state !== 'SUCCESS')) {
+      await recheck(t, { force: true, lateCheck: true });
+    }
+    return true;
+  }
   const extra = { code: cb.code, fee: cb.fee, via: 'callback' };
   if (source.tokenTrusted && cb.state !== 'PENDING') {
     await applyState(t, cb.state, cb.message, cb.externalRef, extra);
-    return true;
-  }
-  if (source.fromHubtelIp && cb.state === 'SUCCESS') {
-    await applyState(t, 'SUCCESS', '', cb.externalRef, extra);
     return true;
   }
   await recheck(t, { force: true, callbackFailure: cb.state === 'FAILED' ? cb.message : null });
   return true;
 }
 
-async function recheck(t: any, opts: { force?: boolean; callbackFailure?: string | null } = {}): Promise<void> {
-  if (['FAILED'].includes(t.status)) return;
+/**
+ * Before another payment is sent for a payout, look again at its recent failed
+ * ones: if one went through after all, the payout is marked paid and nothing
+ * new is sent; if the gateway says one is still in progress, it is reopened.
+ * When the gateway cannot be asked, the resend is refused for now.
+ */
+async function reverifyFailed(kind: PayoutKind, payoutId: string): Promise<void> {
+  const failed = await db.commissionTransfer.findMany({
+    where: { kind, payoutId, status: 'FAILED', createdAt: { gte: new Date(Date.now() - 14 * 86_400_000) } },
+    orderBy: { createdAt: 'desc' },
+    take: 3,
+  });
+  for (const t of failed) {
+    try {
+      await recheck(t, { force: true, lateCheck: true });
+    } catch (err) {
+      console.warn('Payout re-verify failed', t.reference, (err as Error)?.message || err);
+      throw new PayoutError('Could not confirm an earlier failed payment with the gateway. Try again in a few minutes.');
+    }
+  }
+}
+
+async function recheck(t: any, opts: { force?: boolean; callbackFailure?: string | null; lateCheck?: boolean } = {}): Promise<void> {
+  if (t.status === 'REVERSED') return;
+  // A transfer already decided is only looked at again on purpose (webhook, callback, resend).
+  if ((t.status === 'FAILED' || t.status === 'SUCCESS') && !opts.lateCheck) return;
   if (t.gateway === 'PAYSTACK') {
     const v = await paystack.verifyTransfer(t.reference);
     if (v.state === 'NOT_FOUND') {
@@ -393,21 +476,31 @@ async function recheck(t: any, opts: { force?: boolean; callbackFailure?: string
     if (v.amountMinor !== null && v.amountMinor !== paystack.toPesewas(t.amount)) {
       console.error('Payout amount mismatch', t.reference, v.amountMinor, t.amount);
     }
-    if (v.state === 'SUCCESS' && t.status !== 'SUCCESS') return finish(t, 'SUCCESS', null, v.transferCode);
-    if (v.state === 'REVERSED' && t.status !== 'REVERSED') return finish(t, 'REVERSED', v.message || 'Reversed by Paystack', v.transferCode);
-    if (v.state === 'FAILED' && t.status !== 'SUCCESS') return finish(t, 'FAILED', v.message || 'Paystack could not complete the payment', v.transferCode);
+    if (v.state === 'SUCCESS' && t.status !== 'SUCCESS') return finish(t, 'SUCCESS', null, v.transferCode, { via: t.status === 'FAILED' ? 'late success' : 'status check' });
+    if (v.state === 'REVERSED') return finish(t, 'REVERSED', v.message || 'Reversed by Paystack', v.transferCode);
+    if (t.status === 'FAILED' || t.status === 'SUCCESS') {
+      // Still in progress at Paystack although we had called it failed: reopen it, so nothing is resent.
+      if (t.status === 'FAILED' && v.state === 'PENDING') await reopen(t, v.transferCode);
+      return;
+    }
+    if (v.state === 'FAILED') return finish(t, 'FAILED', v.message || 'Paystack could not complete the payment', v.transferCode);
     if (v.state === 'PENDING' && t.status === 'SENDING') {
-      await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING', externalRef: v.transferCode ?? t.externalRef, failureReason: null } });
+      await db.commissionTransfer.updateMany({ where: { id: t.id, status: 'SENDING' }, data: { status: 'PENDING', externalRef: v.transferCode ?? t.externalRef, failureReason: null } });
     }
     return;
   }
   // Hubtel: wait for the callback; status-check only after 5 minutes.
-  if (t.status === 'SUCCESS') return;
   const age = Date.now() - new Date(t.createdAt).getTime();
   if (!opts.force && age < HUBTEL_STATUS_AFTER_MS) return;
   const h = await hubtelPayoutStatus(t.reference);
-  const extra = { fee: h.fee, via: 'status check' };
+  const extra = { fee: h.fee, via: t.status === 'FAILED' ? 'late success' : 'status check' };
+  if (h.state === 'REVERSED') return finish(t, 'REVERSED', h.message || 'Reversed by Hubtel', h.externalRef, extra);
+  if (t.status === 'SUCCESS') return; // only a reversal changes a paid one
   if (h.state === 'SUCCESS') return finish(t, 'SUCCESS', null, h.externalRef, extra);
+  if (t.status === 'FAILED') {
+    if (h.state === 'PENDING') await reopen(t, h.externalRef);
+    return;
+  }
   if (h.state === 'FAILED') return finish(t, 'FAILED', opts.callbackFailure || h.message || 'Hubtel could not complete the payment', h.externalRef, extra);
   // Still pending, or Hubtel does not know it yet. Never call it failed early:
   // until then the one-payment-per-person lock stops a second payment.
@@ -415,7 +508,15 @@ async function recheck(t: any, opts: { force?: boolean; callbackFailure?: string
     return finish(t, 'FAILED', 'Not confirmed by Hubtel after 24 hours. Check the Hubtel dashboard for this reference before sending again.', h.externalRef, extra);
   }
   if (h.state === 'PENDING' && t.status === 'SENDING') {
-    await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING', externalRef: h.externalRef ?? t.externalRef, failureReason: null } });
+    await db.commissionTransfer.updateMany({ where: { id: t.id, status: 'SENDING' }, data: { status: 'PENDING', externalRef: h.externalRef ?? t.externalRef, failureReason: null } });
+  }
+}
+
+/** A transfer we had called failed is still in progress at the gateway: back to PENDING, so nothing is resent. */
+async function reopen(t: any, externalRef: string | null): Promise<void> {
+  const moved = await db.commissionTransfer.updateMany({ where: { id: t.id, status: 'FAILED' }, data: { status: 'PENDING', completedAt: null, failureReason: null, externalRef: externalRef ?? t.externalRef } });
+  if (moved.count) {
+    await createAuditLog({ userId: t.initiatedById, action: 'COMMISSION_PAYOUT_REOPENED', entity: 'CommissionTransfer', entityId: t.id, newValues: { reference: t.reference, gateway: t.gateway, note: 'Marked failed earlier, but the gateway still has it in progress' } });
   }
 }
 
@@ -438,8 +539,8 @@ export async function sweepCommissionTransfers(): Promise<{ checked: number; res
 }
 
 /** Whether a payout row has money sent or on its way, so "Mark as paid" by hand is refused. */
-export async function transferBlocksManualPay(kind: PayoutKind, payoutId: string): Promise<string | null> {
-  const t = await db.commissionTransfer.findFirst({ where: { kind, payoutId, status: { in: ACTIVE } }, select: { status: true } });
+export async function transferBlocksManualPay(kind: PayoutKind, payoutId: string, client: any = db): Promise<string | null> {
+  const t = await client.commissionTransfer.findFirst({ where: { kind, payoutId, status: { in: ACTIVE } }, select: { status: true } });
   if (!t) return null;
   return t.status === 'SUCCESS' ? 'This was paid through the system; it cannot be changed by hand.' : 'A payment to this person is in progress.';
 }

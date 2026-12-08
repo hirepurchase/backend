@@ -357,15 +357,19 @@ export async function setPaid(month: string, leaderId: string, paid: boolean, ac
   if (!period || period.status !== 'APPROVED') throw new Error('Approve the month before recording payments.');
   const payout = await prisma.clusterPayout.findUnique({ where: { periodId_clusterAgentId: { periodId: period.id, clusterAgentId: leaderId } } });
   if (!payout) throw new Error('No payout for this leader in this month.');
-  const { transferBlocksManualPay } = await import('../payouts/commissionPayouts');
-  const blocked = await transferBlocksManualPay('CLUSTER_LEADER', payout.id);
-  if (blocked) throw new Error(blocked);
   if (paid && !reference?.trim()) throw new Error('Enter the payment reference.');
-  await prisma.clusterPayout.update({
-    where: { id: payout.id },
-    data: paid
-      ? { status: 'PAID', paidAt: new Date(), paidById: actorId, reference: reference!.trim().slice(0, 100) }
-      : { status: 'PENDING', paidAt: null, paidById: null, reference: null },
+  const { transferBlocksManualPay } = await import('../payouts/commissionPayouts');
+  // Under the same row lock as "Send payments", so the two can never both pay.
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe('SELECT id FROM "ClusterPayout" WHERE id = $1 FOR UPDATE', payout.id);
+    const blocked = await transferBlocksManualPay('CLUSTER_LEADER', payout.id, tx);
+    if (blocked) throw new Error(blocked);
+    await tx.clusterPayout.update({
+      where: { id: payout.id },
+      data: paid
+        ? { status: 'PAID', paidAt: new Date(), paidById: actorId, reference: reference!.trim().slice(0, 100) }
+        : { status: 'PENDING', paidAt: null, paidById: null, reference: null },
+    });
   });
   return getMonth(month);
 }

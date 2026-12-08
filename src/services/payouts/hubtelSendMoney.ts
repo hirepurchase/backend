@@ -64,7 +64,7 @@ function to233(phone: string): string {
   return d;
 }
 
-export type HubtelPayoutState = 'PENDING' | 'SUCCESS' | 'FAILED';
+export type HubtelPayoutState = 'PENDING' | 'SUCCESS' | 'FAILED' | 'REVERSED';
 
 /** Plain reasons for Hubtel's failure codes. */
 const FAILURE_REASON: Record<string, string> = {
@@ -95,7 +95,8 @@ function stateOfCode(code: string | undefined): HubtelPayoutState {
 function stateOfStatus(status: string | undefined): HubtelPayoutState {
   const s = String(status ?? '').trim().toLowerCase();
   if (['success', 'successful', 'paid', 'completed'].includes(s)) return 'SUCCESS';
-  if (['failed', 'failure', 'declined', 'rejected', 'cancelled', 'reversed'].includes(s)) return 'FAILED';
+  if (['reversed', 'refunded'].includes(s)) return 'REVERSED';
+  if (['failed', 'failure', 'declined', 'rejected', 'cancelled'].includes(s)) return 'FAILED';
   return 'PENDING';
 }
 
