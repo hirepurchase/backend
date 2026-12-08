@@ -1,5 +1,5 @@
 /**
- * Commission payouts through Paystack — LOCAL TEST DATABASE ONLY, fake Paystack.
+ * Commission payouts through Paystack and Hubtel — LOCAL TEST DATABASE ONLY, fake gateways.
  *
  *   DATABASE_URL=postgresql://…@localhost:…/db npx ts-node --transpile-only src/scripts/commissionPayoutTest.ts
  */
@@ -8,7 +8,12 @@ if (!/@(localhost|127\.0\.0\.1)[:/]/.test(url)) {
   console.error('Refusing to run: DATABASE_URL is not a localhost test database.');
   process.exit(2);
 }
-Object.assign(process.env, { ENABLE_SMS_NOTIFICATIONS: 'false', ENABLE_EMAIL_NOTIFICATIONS: 'false', PAYSTACK_SECRET_KEY: 'sk_test_fake', HUBTEL_PAYOUTS_ENABLED: 'false' });
+Object.assign(process.env, {
+  ENABLE_SMS_NOTIFICATIONS: 'false', ENABLE_EMAIL_NOTIFICATIONS: 'false', PAYSTACK_SECRET_KEY: 'sk_test_fake', HUBTEL_PAYOUTS_ENABLED: 'false',
+  HUBTEL_API_KEY: 'hk', HUBTEL_API_SECRET: 'hs', HUBTEL_DISBURSEMENT_ACCOUNT: '11691', HUBTEL_PAYOUT_CALLBACK_URL: 'https://example.test/api/commission-payouts/hubtel/callback',
+});
+delete process.env.HUBTEL_PREPAID_DEPOSIT_ID;
+delete process.env.WEBHOOK_SHARED_TOKEN;
 import assert from 'assert';
 import http from 'http';
 
@@ -27,6 +32,39 @@ const fake = {
   transfers: [] as any[],
   recipients: [] as any[],
 };
+// ── fake Hubtel Send Money ──────────────────────────────────────────────────
+type HPlan = 'accepted' | 'done' | 'forbidden' | 'noanswer' | 'fail2001';
+const hub = {
+  plan: new Map<string, HPlan>(), // by 233 msisdn
+  sends: [] as any[],
+  status: new Map<string, string>(), // by ClientReference: transactionStatus
+  statusCalls: [] as string[],
+};
+function fakeHubtel(req: http.IncomingMessage, res: http.ServerResponse, u: URL, data: any, send: (c: number, j: unknown) => void): boolean {
+  if (!u.pathname.startsWith('/api/merchants/')) return false;
+  if (req.headers.authorization !== `Basic ${Buffer.from('hk:hs').toString('base64')}`) { send(401, { Message: 'Unauthorized' }); return true; }
+  if (u.pathname === '/api/merchants/11691/send/mobilemoney' && req.method === 'POST') {
+    hub.sends.push(data);
+    const plan = hub.plan.get(data.RecipientMsisdn) || 'accepted';
+    if (plan === 'forbidden') { send(403, {}); return true; }
+    if (plan === 'noanswer') { hub.status.set(data.ClientReference, 'success'); req.socket.destroy(); return true; }
+    if (plan === 'fail2001') { send(200, { ResponseCode: '2001', Data: { ClientReference: data.ClientReference, Description: 'Invalid number' } }); return true; }
+    hub.status.set(data.ClientReference, plan === 'done' ? 'success' : 'pending');
+    send(200, { ResponseCode: plan === 'done' ? '0000' : '0001', Data: { TransactionId: `HTX${hub.sends.length}`, ClientReference: data.ClientReference, Description: 'Transaction pending. Expect callback request for final state', Amount: data.Amount, Charges: 0.5, AmountDebited: data.Amount + 0.5 } });
+    return true;
+  }
+  if (u.pathname === '/api/merchants/11691/transactions/status') {
+    const ref = u.searchParams.get('clientReference') || '';
+    hub.statusCalls.push(ref);
+    const st = hub.status.get(ref);
+    if (!st) { send(404, { ResponseCode: '4040', Message: 'Not found' }); return true; }
+    send(200, { ResponseCode: 'success', Data: { TransactionId: 'HTXS', Amount: 1, Fees: 0.01, ClientReference: ref, Channel: 'mtn-gh', transactionStatus: st } });
+    return true;
+  }
+  send(404, { Message: 'no route' });
+  return true;
+}
+
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', (c) => (body += c));
@@ -34,6 +72,7 @@ const server = http.createServer((req, res) => {
     const send = (code: number, json: unknown) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(json)); };
     const u = new URL(req.url || '/', 'http://x');
     const data = body ? JSON.parse(body) : {};
+    if (fakeHubtel(req, res, u, data, send)) return;
     if (req.headers.authorization !== 'Bearer sk_test_fake') return send(401, { status: false, message: 'Invalid key' });
     if (u.pathname === '/bank') return send(200, { status: true, data: [{ name: 'MTN', code: 'MTN' }, { name: 'Telecel Ghana', code: 'VOD' }, { name: 'AirtelTigo', code: 'ATL' }] });
     if (u.pathname === '/balance') return send(200, { status: true, data: [{ currency: 'GHS', balance: fake.balancePesewas }] });
@@ -63,10 +102,15 @@ const server = http.createServer((req, res) => {
 
 async function main() {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  process.env.PAYSTACK_BASE_URL = `http://127.0.0.1:${(server.address() as any).port}`;
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+  process.env.PAYSTACK_BASE_URL = base;
+  process.env.HUBTEL_SEND_MONEY_URL = `${base}/api/merchants/11691/send/mobilemoney`;
+  process.env.HUBTEL_SEND_MONEY_STATUS_URL = `${base}/api/merchants/11691/transactions/status?clientReference={ref}`;
   const { default: prisma } = require('../config/database');
   const db = prisma as any;
   const svc = require('../services/payouts/commissionPayouts');
+  const { parseHubtelPayoutCallback } = require('../services/payouts/hubtelSendMoney');
+  const parse = (body: any) => { const c = parseHubtelPayoutCallback(body); return { ...c, reference: c.reference as string }; };
   const acp = require('../services/agentCompletionPayService');
   const T = `po${Date.now()}`;
   const role = await db.role.upsert({ where: { name: 'AGENT' }, create: { name: 'AGENT' }, update: {} });
@@ -257,6 +301,151 @@ async function main() {
     assert.equal(row.status, 'PAID');
     assert.match(row.reference, /^PAYSTACK/);
   });
+  await check('references are 36 characters or fewer, letters and digits only', async () => {
+    const refs = (await db.commissionTransfer.findMany({ where: { month: MONTH }, select: { reference: true } })).map((r: any) => r.reference).filter((r: string) => !r.startsWith('comm-test-'));
+    assert.ok(refs.length >= 5);
+    for (const r of refs) { assert.ok(r.length <= 36, r); assert.match(r, /^cma3101[0-9a-f]{24}$/); }
+  });
+
+  // ── Hubtel ────────────────────────────────────────────────────────────────
+  console.log('\nHubtel');
+  await check('Hubtel cannot be chosen while switched off', async () => {
+    await assert.rejects(svc.setPayoutGateway('HUBTEL', boss.id), /not switched on/);
+  });
+  process.env.HUBTEL_PAYOUTS_ENABLED = 'true';
+  await svc.setPayoutGateway('HUBTEL', boss.id);
+  const HM = '2031-03';
+  const oldH = await db.agentCompletionPayPeriod.findUnique({ where: { month: HM } });
+  if (oldH) { await db.agentCompletionPayout.deleteMany({ where: { periodId: oldH.id } }); await db.agentCompletionPayPeriod.delete({ where: { id: oldH.id } }); }
+  const hp = await db.agentCompletionPayPeriod.create({ data: { month: HM, status: 'APPROVED', closedById: boss.id, settingsSnapshot: { amountPerCompletion: 20, threshold: 10, startMonth: '2031-01' } } });
+  const hpay: Record<string, string> = {};
+  const hperson = async (first: string, number: string, network = 'MTN') => {
+    const u = await person(first, { number, network, name: `${first} Test`, check: 'MATCHED' });
+    hpay[first] = (await db.agentCompletionPayout.create({ data: { periodId: hp.id, agentId: u.id, completedToDate: 10, qualified: true, count: 10, rate: 20, total: 100, contracts: [] } })).id;
+    return u;
+  };
+  await hperson('HOk', '0241100001');
+  await hperson('HLow', '0241100002');
+  await hperson('HBlock', '0241100003');
+  await hperson('HLost', '0201100004', 'TELECEL');
+  await hperson('HQuiet', '0241100005');
+  await hperson('HForged', '0241100006');
+  await hperson('HIp', '0241100007');
+  await hperson('HBadNum', '0261100008', 'AIRTELTIGO');
+  hub.plan.set('233241100003', 'forbidden');
+  hub.plan.set('233201100004', 'noanswer');
+  hub.plan.set('233261100008', 'fail2001');
+  const htr = async (who: string) => db.commissionTransfer.findFirst({ where: { payoutId: hpay[who] }, orderBy: { createdAt: 'desc' } });
+  const hrow = async (who: string) => db.agentCompletionPayout.findUnique({ where: { id: hpay[who] } });
+  const settleH = async () => { for (let i = 0; i < 50; i++) { const busy = await db.commissionTransfer.count({ where: { month: HM, status: 'QUEUED' } }); if (!busy) break; await sleep(100); } await sleep(300); };
+  const age = (id: string, minutes: number) => db.$executeRawUnsafe(`UPDATE "CommissionTransfer" SET "createdAt" = now() - ($2 || ' minutes')::interval, "updatedAt" = now() - ($2 || ' minutes')::interval WHERE id = $1`, id, String(minutes));
+
+  await check('send: request matches Hubtel’s format; reference ≤ 36 characters', async () => {
+    const r = await svc.sendPayouts({ kind: 'AGENT_COMPLETION', month: HM, adminId: boss.id, items: Object.values(hpay).map((payoutId) => ({ payoutId })) });
+    assert.equal(r.queued, 8);
+    assert.equal(r.gateway, 'HUBTEL');
+    await settleH();
+    const t = await htr('HOk');
+    const sent = hub.sends.find((x) => x.ClientReference === t.reference);
+    assert.ok(t.reference.length <= 36 && /^cma3103[0-9a-f]{24}$/.test(t.reference), t.reference);
+    assert.deepEqual([sent.RecipientMsisdn, sent.Channel, sent.Amount], ['233241100001', 'mtn-gh', 100]);
+    assert.equal(sent.PrimaryCallbackURL.split('?')[0], 'https://example.test/api/commission-payouts/hubtel/callback');
+    assert.equal(hub.sends.find((x) => x.RecipientMsisdn === '233201100004').Channel, 'vodafone-gh');
+    assert.equal(t.status, 'PENDING', 'accepted (0001) waits for the callback');
+    assert.equal((await hrow('HOk')).status, 'PENDING');
+  });
+  await check('success callback (trusted) marks it paid, without a status check', async () => {
+    const t = await htr('HOk');
+    const calls = hub.statusCalls.length;
+    const cb = parse({ ResponseCode: '0000', Data: { ClientReference: t.reference, TransactionId: 'HTX-DONE', Description: 'Transaction successful', Amount: 100, Charges: 0.5, AmountDebited: 100.5 } });
+    assert.equal(await svc.handleHubtelPayoutCallback(cb, { tokenTrusted: true, fromHubtelIp: false }), true);
+    assert.equal((await htr('HOk')).status, 'SUCCESS');
+    const p = await hrow('HOk');
+    assert.equal(p.status, 'PAID');
+    assert.equal(p.reference, 'HUBTEL HTX-DONE');
+    assert.equal(hub.statusCalls.length, calls);
+  });
+  await check('failure callback 4075 (trusted): failed with the top-up message, still owed', async () => {
+    const t = await htr('HLow');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '4075', Data: { ClientReference: t.reference, Description: 'Insufficient prepaid balance' } }), { tokenTrusted: true, fromHubtelIp: false });
+    const after = await htr('HLow');
+    assert.equal(after.status, 'FAILED');
+    assert.match(after.failureReason, /Top it up/);
+    assert.equal((await hrow('HLow')).status, 'PENDING');
+  });
+  await check('403 from Hubtel: failed with the whitelist message', async () => {
+    const t = await htr('HBlock');
+    assert.equal(t.status, 'FAILED');
+    assert.match(t.failureReason, /whitelist/);
+  });
+  await check('failure code 2001 at send: failed with a plain reason', async () => {
+    const t = await htr('HBadNum');
+    assert.equal(t.status, 'FAILED');
+    assert.match(t.failureReason, /not registered for mobile money/);
+  });
+  await check('no answer: left sending; no status check before 5 minutes', async () => {
+    const t = await htr('HLost');
+    assert.equal(t.status, 'SENDING');
+    const calls = hub.statusCalls.length;
+    await db.$executeRawUnsafe(`UPDATE "CommissionTransfer" SET "updatedAt" = now() - interval '3 minutes' WHERE id = $1`, t.id);
+    await svc.sweepCommissionTransfers();
+    await svc.listPayable('AGENT_COMPLETION', HM);
+    assert.equal(hub.statusCalls.length, calls);
+    assert.equal((await htr('HLost')).status, 'SENDING');
+  });
+  await check('after 5 minutes the status check (transactionStatus: success) marks it paid — not failed', async () => {
+    const t = await htr('HLost');
+    await age(t.id, 6);
+    await svc.sweepCommissionTransfers();
+    assert.ok(hub.statusCalls.includes(t.reference));
+    assert.equal((await htr('HLost')).status, 'SUCCESS');
+    assert.equal((await hrow('HLost')).status, 'PAID');
+    assert.equal(hub.sends.filter((x) => x.ClientReference === t.reference).length, 1, 'sent once');
+  });
+  await check('untrusted failure callback (no token, not Hubtel’s IP) is checked with Hubtel first', async () => {
+    const t = await htr('HForged');
+    hub.status.set(t.reference, 'success');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '2001', Data: { ClientReference: t.reference, Description: 'forged' } }), { tokenTrusted: false, fromHubtelIp: false });
+    assert.equal((await htr('HForged')).status, 'SUCCESS');
+  });
+  await check('untrusted success callback is not believed while Hubtel says pending', async () => {
+    const t = await htr('HQuiet');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '0000', Data: { ClientReference: t.reference } }), { tokenTrusted: false, fromHubtelIp: false });
+    assert.equal((await htr('HQuiet')).status, 'PENDING');
+    assert.equal((await hrow('HQuiet')).status, 'PENDING');
+  });
+  await check('success callback from Hubtel’s IP (no token) marks it paid', async () => {
+    const t = await htr('HIp');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '0000', Data: { ClientReference: t.reference, TransactionId: 'HTX-IP' } }), { tokenTrusted: false, fromHubtelIp: true });
+    assert.equal((await hrow('HIp')).status, 'PAID');
+  });
+  await check('still unknown after 24 hours: failed with "check the Hubtel dashboard"', async () => {
+    const t = await htr('HQuiet');
+    await age(t.id, 25 * 60);
+    await svc.sweepCommissionTransfers();
+    const after = await htr('HQuiet');
+    assert.equal(after.status, 'FAILED');
+    assert.match(after.failureReason, /Hubtel dashboard/);
+  });
+  await check('a callback for a finished transfer changes nothing', async () => {
+    const t = await htr('HOk');
+    await svc.handleHubtelPayoutCallback(parse({ ResponseCode: '2001', Data: { ClientReference: t.reference } }), { tokenTrusted: true, fromHubtelIp: true });
+    assert.equal((await htr('HOk')).status, 'SUCCESS');
+  });
+  await check('test send: GHS 1, short reference, recorded in the audit trail only', async () => {
+    const before = await db.commissionTransfer.count();
+    const r = await svc.hubtelTestSend({ adminId: boss.id, phone: '024 110 0099', network: 'MTN' });
+    assert.equal(r.amount, 1);
+    assert.equal(r.state, 'PENDING');
+    assert.equal(r.code, '0001');
+    assert.match(r.reference, /^cmt\d{4}[0-9a-f]{24}$/);
+    assert.equal(await db.commissionTransfer.count(), before);
+    assert.equal(await db.auditLog.count({ where: { action: 'HUBTEL_PAYOUT_TEST', entityId: r.reference } }), 1);
+    await assert.rejects(svc.hubtelTestSend({ adminId: boss.id, phone: '12345', network: 'MTN' }), /10-digit/);
+  });
+  await svc.setPayoutGateway('PAYSTACK', boss.id);
+  process.env.HUBTEL_PAYOUTS_ENABLED = 'false';
+
   await check('every payment sent, failed or reversed has an audit entry', async () => {
     const n = await db.auditLog.count({ where: { action: { in: ['COMMISSION_PAYOUT_SENT', 'COMMISSION_PAYOUT_FAILED', 'COMMISSION_PAYOUT_REVERSED'] }, createdAt: { gte: new Date(Date.now() - 10 * 60_000) } } });
     assert.ok(n >= 10, `got ${n}`);

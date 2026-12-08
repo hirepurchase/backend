@@ -20,12 +20,27 @@ import crypto from 'crypto';
 import prisma from '../../config/database';
 import { createAuditLog } from '../auditService';
 import * as paystack from '../gateways/paystack';
-import { hubtelPayoutBlockReason, hubtelPayoutStatus, hubtelSendMoney, isHubtelPayoutReady } from './hubtelSendMoney';
+import { HubtelPayoutState, hubtelPayoutBlockReason, hubtelPayoutStatus, hubtelSendMoney, isHubtelPayoutReady } from './hubtelSendMoney';
 
 const db = prisma as any;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const ACTIVE = ['QUEUED', 'SENDING', 'PENDING', 'SUCCESS'];
 const MISMATCH_CHECKS = ['MISMATCH', 'NOT_REGISTERED'];
+/** Hubtel: ask for the status only when no callback has come after this long (their docs). */
+const HUBTEL_STATUS_AFTER_MS = 5 * 60_000;
+/** Hubtel: still unknown after this long, stop waiting and tell the admin to check the dashboard. */
+const HUBTEL_GIVE_UP_MS = 24 * 60 * 60_000;
+export const HUBTEL_CALLBACK_IPS = ['18.202.122.131'];
+
+/**
+ * Our reference for a transfer: at most 36 characters, letters and digits only
+ * (Hubtel's ClientReference limit; Paystack accepts it too). e.g. cma2611 + 24 hex.
+ */
+export function transferReference(kind: PayoutKind | 'TEST', month: string): string {
+  const tag = kind === 'AGENT_COMPLETION' ? 'a' : kind === 'CLUSTER_LEADER' ? 'l' : 't';
+  const yymm = month.replace(/\D/g, '').slice(2, 6);
+  return `cm${tag}${yymm}${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+}
 
 export type PayoutKind = 'AGENT_COMPLETION' | 'CLUSTER_LEADER';
 export type PayoutGateway = 'PAYSTACK' | 'HUBTEL';
@@ -188,7 +203,7 @@ export async function sendPayouts(params: {
           data: {
             kind, month: params.month, payoutId: p.id, recipientId: p[k.person], amount: round2(p.total), gateway,
             phone: who.payoutMomoNumber, network: who.payoutMomoNetwork, registeredName: who.payoutMomoName, nameCheck: who.payoutMomoCheck,
-            confirmedMismatch: mismatch, reference: `comm-${kind === 'AGENT_COMPLETION' ? 'ag' : 'cl'}-${params.month}-${crypto.randomUUID().replace(/-/g, '')}`,
+            confirmedMismatch: mismatch, reference: transferReference(kind, params.month),
             status: 'QUEUED', initiatedById: params.adminId,
           },
         });
@@ -263,7 +278,7 @@ async function sendOne(id: string): Promise<void> {
       }
     } else {
       const r = await hubtelSendMoney({ amount: t.amount, phone: t.phone, network: t.network, name: t.registeredName || 'Commission', reference: t.reference, description: reason });
-      await applyState(t, r.state, r.message, r.externalRef);
+      await applyState(t, r.state, r.message, r.externalRef, { code: r.code, fee: r.fee });
     }
   } catch (err: any) {
     // No answer: leave it SENDING; the sweep checks by reference before anything is resent.
@@ -286,14 +301,16 @@ async function paystackRecipientFor(t: any): Promise<string> {
   return code;
 }
 
-async function applyState(t: any, state: string, message: string, externalRef: string | null): Promise<void> {
-  if (state === 'SUCCESS') return finish(t, 'SUCCESS', null, externalRef);
-  if (state === 'FAILED' || state === 'REVERSED') return finish(t, state, message || 'The gateway refused the payment', externalRef);
+type Extra = { code?: string | null; fee?: number | null; via?: string };
+
+async function applyState(t: any, state: string, message: string, externalRef: string | null, extra?: Extra): Promise<void> {
+  if (state === 'SUCCESS') return finish(t, 'SUCCESS', null, externalRef, extra);
+  if (state === 'FAILED' || state === 'REVERSED') return finish(t, state, message || 'The gateway refused the payment', externalRef, extra);
   await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING', externalRef: externalRef ?? t.externalRef, failureReason: null } });
 }
 
 /** The end of a transfer. Success marks the payout paid; a reversal after success unmarks it. */
-async function finish(t: any, status: 'SUCCESS' | 'FAILED' | 'REVERSED', failureReason: string | null, externalRef: string | null): Promise<void> {
+async function finish(t: any, status: 'SUCCESS' | 'FAILED' | 'REVERSED', failureReason: string | null, externalRef: string | null, extra?: Extra): Promise<void> {
   const k = KIND[t.kind as PayoutKind];
   const was = t.status;
   await db.$transaction(async (tx: any) => {
@@ -315,7 +332,7 @@ async function finish(t: any, status: 'SUCCESS' | 'FAILED' | 'REVERSED', failure
     action: status === 'SUCCESS' ? 'COMMISSION_PAYOUT_SENT' : status === 'REVERSED' ? 'COMMISSION_PAYOUT_REVERSED' : 'COMMISSION_PAYOUT_FAILED',
     entity: 'CommissionTransfer',
     entityId: t.id,
-    newValues: { kind: t.kind, month: t.month, recipientId: t.recipientId, amount: t.amount, gateway: t.gateway, phone: `${t.phone.slice(0, 3)}****${t.phone.slice(-3)}`, reference: t.reference, externalRef, failureReason },
+    newValues: { kind: t.kind, month: t.month, recipientId: t.recipientId, amount: t.amount, gateway: t.gateway, phone: `${t.phone.slice(0, 3)}****${t.phone.slice(-3)}`, reference: t.reference, externalRef, failureReason, ...(extra?.code ? { gatewayCode: extra.code } : {}), ...(extra?.fee != null ? { fee: extra.fee } : {}), ...(extra?.via ? { via: extra.via } : {}) },
   });
 }
 
@@ -329,14 +346,40 @@ export async function handlePaystackTransferEvent(reference: string): Promise<bo
   return true;
 }
 
-export async function handleHubtelPayoutCallback(reference: string): Promise<boolean> {
-  const t = await db.commissionTransfer.findUnique({ where: { reference } });
+/**
+ * Hubtel payout callback. Hubtel's callback is the main signal (their docs say
+ * to status-check only when no callback came within 5 minutes).
+ *  - trusted (our shared token matched): applied as reported;
+ *  - from Hubtel's callback IP without a token: a success is applied; a failure
+ *    is confirmed with the status check first, because a forged "failed" could
+ *    lead to the person being paid a second time;
+ *  - anything else: the status check decides.
+ */
+export async function handleHubtelPayoutCallback(cb: {
+  reference: string;
+  state: HubtelPayoutState;
+  externalRef: string | null;
+  message: string;
+  code: string | null;
+  fee: number | null;
+}, source: { tokenTrusted: boolean; fromHubtelIp: boolean }): Promise<boolean> {
+  const t = await db.commissionTransfer.findUnique({ where: { reference: cb.reference } });
   if (!t) return false;
-  await recheck(t);
+  if (t.gateway !== 'HUBTEL' || ['SUCCESS', 'FAILED', 'REVERSED'].includes(t.status)) return true;
+  const extra = { code: cb.code, fee: cb.fee, via: 'callback' };
+  if (source.tokenTrusted && cb.state !== 'PENDING') {
+    await applyState(t, cb.state, cb.message, cb.externalRef, extra);
+    return true;
+  }
+  if (source.fromHubtelIp && cb.state === 'SUCCESS') {
+    await applyState(t, 'SUCCESS', '', cb.externalRef, extra);
+    return true;
+  }
+  await recheck(t, { force: true, callbackFailure: cb.state === 'FAILED' ? cb.message : null });
   return true;
 }
 
-async function recheck(t: any): Promise<void> {
+async function recheck(t: any, opts: { force?: boolean; callbackFailure?: string | null } = {}): Promise<void> {
   if (['FAILED'].includes(t.status)) return;
   if (t.gateway === 'PAYSTACK') {
     const v = await paystack.verifyTransfer(t.reference);
@@ -358,16 +401,22 @@ async function recheck(t: any): Promise<void> {
     }
     return;
   }
+  // Hubtel: wait for the callback; status-check only after 5 minutes.
+  if (t.status === 'SUCCESS') return;
+  const age = Date.now() - new Date(t.createdAt).getTime();
+  if (!opts.force && age < HUBTEL_STATUS_AFTER_MS) return;
   const h = await hubtelPayoutStatus(t.reference);
-  if (h.state === 'NOT_FOUND') {
-    if (t.status === 'SENDING' && Date.now() - new Date(t.updatedAt).getTime() > 5 * 60_000) {
-      await finish(t, 'FAILED', 'Hubtel did not receive the payment; nothing was sent. Send again.', null);
-    }
-    return;
+  const extra = { fee: h.fee, via: 'status check' };
+  if (h.state === 'SUCCESS') return finish(t, 'SUCCESS', null, h.externalRef, extra);
+  if (h.state === 'FAILED') return finish(t, 'FAILED', opts.callbackFailure || h.message || 'Hubtel could not complete the payment', h.externalRef, extra);
+  // Still pending, or Hubtel does not know it yet. Never call it failed early:
+  // until then the one-payment-per-person lock stops a second payment.
+  if (age > HUBTEL_GIVE_UP_MS) {
+    return finish(t, 'FAILED', 'Not confirmed by Hubtel after 24 hours. Check the Hubtel dashboard for this reference before sending again.', h.externalRef, extra);
   }
-  if (h.state === 'SUCCESS' && t.status !== 'SUCCESS') return finish(t, 'SUCCESS', null, h.externalRef);
-  if (h.state === 'FAILED' && t.status !== 'SUCCESS') return finish(t, 'FAILED', h.message || 'Hubtel could not complete the payment', h.externalRef);
-  if (h.state === 'PENDING' && t.status === 'SENDING') await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING' } });
+  if (h.state === 'PENDING' && t.status === 'SENDING') {
+    await db.commissionTransfer.update({ where: { id: t.id }, data: { status: 'PENDING', externalRef: h.externalRef ?? t.externalRef, failureReason: null } });
+  }
 }
 
 /** Every few minutes: re-check unfinished transfers and pick up any left queued by a restart. */
@@ -393,4 +442,36 @@ export async function transferBlocksManualPay(kind: PayoutKind, payoutId: string
   const t = await db.commissionTransfer.findFirst({ where: { kind, payoutId, status: { in: ACTIVE } }, select: { status: true } });
   if (!t) return null;
   return t.status === 'SUCCESS' ? 'This was paid through the system; it cannot be changed by hand.' : 'A payment to this person is in progress.';
+}
+
+/**
+ * A small test payment through Hubtel to a number the super admin types, to
+ * prove Send Money works from this server. Not commission: no payout row is
+ * touched; it is recorded in the audit trail only.
+ */
+export async function hubtelTestSend(params: { adminId: string; phone: string; network: string; amount?: number }) {
+  const block = hubtelPayoutBlockReason();
+  if (block) throw new PayoutError(block, 409);
+  const digits = String(params.phone || '').replace(/\D/g, '');
+  const local = digits.startsWith('233') ? `0${digits.slice(3)}` : digits;
+  if (!/^0\d{9}$/.test(local)) throw new PayoutError('Enter a 10-digit mobile money number, e.g. 024xxxxxxx');
+  const network = String(params.network || '').toUpperCase();
+  if (!['MTN', 'TELECEL', 'VODAFONE', 'AIRTELTIGO'].includes(network)) throw new PayoutError('Choose the network: MTN, Telecel or AirtelTigo');
+  const amount = round2(Math.min(Math.max(Number(params.amount) || 1, 1), 5));
+  const now = new Date();
+  const reference = transferReference('TEST', `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`);
+  let result: any;
+  try {
+    result = await hubtelSendMoney({ amount, phone: local, network, name: 'Payout test', reference, description: 'Payout test' });
+  } catch (err: any) {
+    result = { state: 'UNKNOWN', code: null, fee: null, externalRef: null, message: `No answer from Hubtel (${err?.code || err?.message || 'timeout'}). If the money arrives, it worked; if Hubtel timed out, the server IP may not be whitelisted.` };
+  }
+  await createAuditLog({
+    userId: params.adminId,
+    action: 'HUBTEL_PAYOUT_TEST',
+    entity: 'CommissionTransfer',
+    entityId: reference,
+    newValues: { amount, network, phone: `${local.slice(0, 3)}****${local.slice(-3)}`, reference, state: result.state, code: result.code, httpStatus: result.httpStatus ?? null, message: result.message },
+  });
+  return { reference, amount, state: result.state, code: result.code ?? null, message: result.message, fee: result.fee ?? null, transactionId: result.externalRef ?? null };
 }

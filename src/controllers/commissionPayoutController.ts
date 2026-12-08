@@ -2,13 +2,15 @@ import { Response } from 'express';
 import bcrypt from 'bcryptjs';
 import prisma from '../config/database';
 import { AuthenticatedRequest, AdminUserPayload } from '../types';
-import { validateWebhookRequest } from '../utils/callbackSecurity';
+import { isWebhookTokenConfigured, validateWebhookRequest } from '../utils/callbackSecurity';
 import { parseHubtelPayoutCallback } from '../services/payouts/hubtelSendMoney';
 import {
   PayoutError,
   getPayoutGateway,
   gatewayBlock,
+  HUBTEL_CALLBACK_IPS,
   handleHubtelPayoutCallback,
+  hubtelTestSend,
   listPayable,
   sendPayouts,
   setPayoutGateway,
@@ -68,7 +70,13 @@ export async function putPayoutSettings(req: AuthenticatedRequest, res: Response
   } catch (e) { fail(res, e); }
 }
 
-// POST /commission-payouts/hubtel/callback — no login; the outcome is re-checked with Hubtel.
+/** The caller's address: the first x-forwarded-for hop (App Platform is behind a proxy). */
+function callerIp(req: AuthenticatedRequest): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (fwd || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+}
+
+// POST /commission-payouts/hubtel/callback — no login. See handleHubtelPayoutCallback for what is trusted.
 export async function hubtelPayoutCallback(req: AuthenticatedRequest, res: Response) {
   try {
     const webhookError = validateWebhookRequest(req as any);
@@ -77,9 +85,27 @@ export async function hubtelPayoutCallback(req: AuthenticatedRequest, res: Respo
       return;
     }
     res.status(200).json({ received: true });
-    const { reference } = parseHubtelPayoutCallback(req.body);
-    if (reference) await handleHubtelPayoutCallback(reference);
+    const cb = parseHubtelPayoutCallback(req.body);
+    if (!cb.reference) return;
+    const ip = callerIp(req);
+    const handled = await handleHubtelPayoutCallback({ ...cb, reference: cb.reference }, {
+      tokenTrusted: isWebhookTokenConfigured(),
+      fromHubtelIp: HUBTEL_CALLBACK_IPS.includes(ip),
+    });
+    if (!handled) console.info('Hubtel payout callback for an unknown reference (a test payment?)', cb.reference, cb.code, ip);
   } catch (e) {
     console.error('Hubtel payout callback error:', e);
   }
+}
+
+// POST /commission-payouts/hubtel/test { phone, network, password } — super admins; GHS 1 to prove Send Money works.
+export async function postHubtelTest(req: AuthenticatedRequest, res: Response) {
+  try {
+    const admin = me(req);
+    const password = String(req.body?.password || '');
+    if (!password) throw new PayoutError('Enter your password to confirm.');
+    const user = await prisma.adminUser.findUnique({ where: { id: admin.id }, select: { password: true } });
+    if (!user || !(await bcrypt.compare(password, user.password))) throw new PayoutError('Password is incorrect.', 400);
+    res.json(await hubtelTestSend({ adminId: admin.id, phone: String(req.body?.phone || ''), network: String(req.body?.network || '') }));
+  } catch (e) { fail(res, e); }
 }
