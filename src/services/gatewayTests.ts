@@ -17,7 +17,7 @@ import { createAuditLog } from './auditService';
 import * as paystack from './gateways/paystack';
 import { checkHubtelPaymentStatus, initiateHubtelReceiveMoney } from './hubtelService';
 import { hubtelPayoutStatus, hubtelSendMoney, hubtelSendMoneySetupBlock } from './payouts/hubtelSendMoney';
-import { transferReference } from './payouts/commissionPayouts';
+import { payoutSmsText, transferReference } from './payouts/commissionPayouts';
 
 export type TestKind = 'COLLECT' | 'PAYOUT';
 export type TestGateway = 'PAYSTACK' | 'HUBTEL';
@@ -93,12 +93,12 @@ export async function startGatewayTest(params: { adminId: string; kind: TestKind
       result = { state: r.status === 'PENDING' ? 'PENDING' : 'FAILED', message: r.status === 'PENDING' ? 'Prompt sent: approve it on the phone.' : r.message, externalRef: r.transactionId };
     } else if (gateway === 'PAYSTACK') {
       const recipient = await paystack.createMobileMoneyRecipient({ name: 'Payout test', phone, network, description: 'Payment test page' });
-      const r = await paystack.initiateTransfer({ amount, recipientCode: recipient, reference, reason: 'Payout test' });
+      const r = await paystack.initiateTransfer({ amount, recipientCode: recipient, reference, reason: payoutSmsText('TEST') });
       result = r.state === 'OTP'
         ? { state: 'FAILED', message: 'Paystack is asking for a one-time code for transfers. Switch off "Confirm transfers with OTP" in the Paystack dashboard.', externalRef: r.transferCode }
         : { state: r.state, message: r.message, externalRef: r.transferCode };
     } else {
-      const r = await hubtelSendMoney({ amount, phone, network, name: 'Payout test', reference, description: 'Payout test' });
+      const r = await hubtelSendMoney({ amount, phone, network, name: 'Payout test', reference, description: payoutSmsText('TEST') });
       result = { state: r.state, message: r.message, code: r.code, fee: r.fee, externalRef: r.externalRef };
     }
   } catch (err: any) {

@@ -203,6 +203,7 @@ async function main() {
     const sent = fake.transfers.find((x) => x.reference === t.reference);
     assert.equal(sent.amount, 20000, 'GHS 200 in pesewas');
     assert.equal(sent.source, 'balance');
+    assert.match(sent.reason, /^AidooTech (Completion|Leader pay) [A-Z][a-z]{2} \d{4}$/, 'MoMo SMS reference names us and the payment kind');
     const rcp = fake.recipients.find((r) => r.account_number === '0241000001');
     assert.deepEqual([rcp.type, rcp.bank_code, rcp.currency], ['mobile_money', 'MTN', 'GHS']);
   });
@@ -442,6 +443,7 @@ async function main() {
     const sent = hub.sends.find((x) => x.ClientReference === t.reference);
     assert.ok(t.reference.length <= 36 && /^cma3103[0-9a-f]{24}$/.test(t.reference), t.reference);
     assert.deepEqual([sent.RecipientMsisdn, sent.Channel, sent.Amount], ['233241100001', 'mtn-gh', 100]);
+    assert.equal(sent.Description, 'AidooTech Completion Mar 2031');
     assert.equal(sent.PrimaryCallbackURL.split('?')[0], 'https://example.test/api/commission-payouts/hubtel/callback');
     assert.equal(hub.sends.find((x) => x.RecipientMsisdn === '233201100004').Channel, 'vodafone-gh');
     assert.equal(t.status, 'PENDING', 'accepted (0001) waits for the callback');

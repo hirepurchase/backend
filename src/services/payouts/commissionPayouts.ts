@@ -62,6 +62,18 @@ export function asKind(value: string): PayoutKind {
   throw new PayoutError('Unknown payout type', 404);
 }
 
+// The text the person sees after "Reference:" in their MoMo SMS. The sender
+// shows as the gateway (e.g. "Paystack Ghana Limited"), so it names us first.
+// Kept short: networks may cut a long reference.
+const PAYOUT_SMS_NAME = (process.env.PAYOUT_SMS_NAME || 'AidooTech').trim();
+const SMS_LABEL: Record<PayoutKind, string> = { AGENT_COMPLETION: 'Completion', CLUSTER_LEADER: 'Leader pay' };
+
+/** e.g. "AidooTech Completion Nov 2026", "AidooTech Leader pay Nov 2026", "AidooTech payout test". */
+export function payoutSmsText(kind: PayoutKind | 'TEST', month?: string): string {
+  if (kind === 'TEST') return `${PAYOUT_SMS_NAME} payout test`;
+  return `${PAYOUT_SMS_NAME} ${SMS_LABEL[kind]}${month ? ` ${monthLabel(month)}` : ''}`;
+}
+
 function monthLabel(month: string): string {
   const [y, m] = month.split('-').map(Number);
   return new Date(y, m - 1, 1).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
@@ -290,7 +302,7 @@ async function sendOne(id: string): Promise<void> {
   const claimed = await db.commissionTransfer.updateMany({ where: { id, status: 'QUEUED' }, data: { status: 'SENDING' } });
   if (claimed.count === 0) return;
   const t = await db.commissionTransfer.findUnique({ where: { id } });
-  const reason = `${KIND[t.kind as PayoutKind].label} ${monthLabel(t.month)}`;
+  const reason = payoutSmsText(t.kind as PayoutKind, t.month);
   const payout = await db[KIND[t.kind as PayoutKind].payout].findUnique({ where: { id: t.payoutId }, select: { status: true } });
   if (!payout || payout.status === 'PAID') {
     await finish(t, 'FAILED', 'Already marked as paid; nothing was sent.', null);
