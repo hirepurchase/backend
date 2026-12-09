@@ -395,6 +395,30 @@ async function main() {
     assert.equal(jan ? jan.amount : 0, Math.round(expected * 100) / 100);
   });
 
+  await check('payment report: who was paid, how, the reference and fee; totals add up', async () => {
+    const { paymentReport } = require('../services/payouts/paymentReport');
+    const r = await paymentReport(MONTH);
+    const line = (p: any) => r.lines.find((l: any) => l.kind === 'AGENT_COMPLETION' && l.recipientId === p.id);
+    const a = line(bad); // refused first, then sent again and paid
+    assert.deepEqual([a.status, a.method, a.amount, a.fee, a.feeEstimated], ['PAID', 'PAYSTACK', 240, 1, true]);
+    assert.match(a.reference, /^TRF_/);
+    assert.equal(a.paidBy && typeof a.paidBy, 'string');
+    assert.ok(a.paidAt && a.phone && a.failedTries >= 1);
+    const rev = line(ok); // paid, then reversed: owed again
+    assert.deepEqual([rev.status, rev.method, rev.paidAt], ['FAILED', null, null]);
+    assert.ok(rev.lastFailure);
+    const h = line(hand);
+    assert.deepEqual([h.status, h.method, h.reference, h.fee], ['PAID', 'MANUAL', 'CASH', null]);
+    assert.equal(line(none).status, 'NOT_PAID');
+    const sec = r.sections.find((x: any) => x.kind === 'AGENT_COMPLETION');
+    assert.equal(sec.status, 'APPROVED');
+    assert.equal(Math.round((sec.paid + sec.inProgress + sec.notPaid) * 100), Math.round(sec.total * 100));
+    const m = r.totals.byMethod;
+    assert.equal(Math.round((m.PAYSTACK.amount + m.HUBTEL.amount + m.MANUAL.amount) * 100), Math.round(r.totals.paid * 100));
+    assert.equal(m.PAYSTACK.count + m.HUBTEL.count + m.MANUAL.count, r.totals.paidCount);
+    assert.equal(r.totals.complete, false, 'someone is still owed');
+    for (const l of r.lines.filter((x: any) => x.status === 'FAILED')) assert.ok(l.lastFailure, 'failed lines say why');
+  });
   await check('references are 36 characters or fewer, letters and digits only', async () => {
     const refs = (await db.commissionTransfer.findMany({ where: { month: MONTH, initiatedById: boss.id }, select: { reference: true } })).map((r: any) => r.reference).filter((r: string) => !r.startsWith('comm-test-'));
     assert.ok(refs.length >= 5);

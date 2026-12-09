@@ -15,6 +15,7 @@ import {
 } from '../services/payouts/commissionPayouts';
 import { isPaystackConfigured } from '../services/gateways/paystack';
 import { fundingReport } from '../services/payouts/fundingReport';
+import { paymentReport } from '../services/payouts/paymentReport';
 import { hubtelPayoutBlockReason } from '../services/payouts/hubtelSendMoney';
 
 const me = (req: AuthenticatedRequest) => req.user as AdminUserPayload;
@@ -30,6 +31,14 @@ export async function getFunding(req: AuthenticatedRequest, res: Response) {
   try {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(req.params.month)) throw new PayoutError('Month must be YYYY-MM');
     res.json(await fundingReport(req.params.month));
+  } catch (e) { fail(res, e); }
+}
+
+// GET /commission-payouts/report/:month — who was paid for the month, how and when
+export async function getPaymentReport(req: AuthenticatedRequest, res: Response) {
+  try {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(req.params.month)) throw new PayoutError('Month must be YYYY-MM');
+    res.json(await paymentReport(req.params.month));
   } catch (e) { fail(res, e); }
 }
 
