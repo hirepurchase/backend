@@ -2226,13 +2226,28 @@ export async function amendContract(req: AuthenticatedRequest, res: Response): P
       // Rebuild unpaid installment amounts, preserving existing due dates where possible.
       // The last remaining installment absorbs any rounding difference.
       const keptUnpaidInstallments = unpaidInstallments.slice(0, remainingInstallmentCount);
+      const droppedPartPaid = unpaidInstallments.slice(remainingInstallmentCount).filter((inst) => inst.paidAmount > 0.005);
+      if (droppedPartPaid.length > 0) {
+        res.status(400).json({ error: `Installment #${droppedPartPaid[0].installmentNo} is part paid and cannot be removed. Keep more installments.` });
+        return;
+      }
+      // Part payments already on the unpaid installments stay on them, so the
+      // amounts must cover them as well as the remaining balance. Leaving them
+      // out took each part payment off twice and left the schedule short.
+      const partPaidOnUnpaid = roundMoney(keptUnpaidInstallments.reduce((sum, inst) => sum + inst.paidAmount, 0));
+      const toSchedule = roundMoney(remainingBalance + partPaidOnUnpaid);
       const redistributedAmounts = Array.from({ length: remainingInstallmentCount }, (_, idx) => {
         const isLast = idx === remainingInstallmentCount - 1;
         const amount = isLast
-          ? Math.round((remainingBalance - newInstallmentAmount * (remainingInstallmentCount - 1)) * 100) / 100
+          ? Math.round((toSchedule - newInstallmentAmount * (remainingInstallmentCount - 1)) * 100) / 100
           : newInstallmentAmount;
         return Math.max(0, amount);
       });
+      const shrunkBelowPaid = keptUnpaidInstallments.find((inst, idx) => redistributedAmounts[idx] < inst.paidAmount - 0.005);
+      if (shrunkBelowPaid) {
+        res.status(400).json({ error: `Installment #${shrunkBelowPaid.installmentNo} already has GHS ${shrunkBelowPaid.paidAmount.toFixed(2)} paid, more than its new amount. Use fewer installments.` });
+        return;
+      }
       const updatedUnpaidData = keptUnpaidInstallments.map((inst, idx) => ({
         id: inst.id,
         amount: redistributedAmounts[idx],
