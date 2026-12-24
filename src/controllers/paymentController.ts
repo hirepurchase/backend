@@ -17,7 +17,7 @@ import {
 import { AdminUserPayload, AuthenticatedRequest, WebhookPayload } from '../types';
 import { validateWebhookRequest } from '../utils/callbackSecurity';
 import { generateTransactionRef, sanitizePhoneNumber, validatePhoneNumber, roundMoney, isMoneyGte } from '../utils/helpers';
-import { allocatePaymentAcrossContract } from '../services/paymentAllocationService';
+import { allocatePaymentAcrossContract, moneyTowardsPrice, principalOutstanding } from '../services/paymentAllocationService';
 import { rebuildPenaltyAllocation, OWED_PENALTY_WHERE } from '../services/penaltyService';
 
 /**
@@ -482,16 +482,9 @@ async function processSuccessfulPayment(paymentId: string): Promise<void> {
 
     // Update contract totals
     // CORRECTED LOGIC: totalPaid = deposit + sum of all successful payments
-    const allSuccessfulPayments = await tx.paymentTransaction.findMany({
-      where: {
-        contractId: contract.id,
-        status: 'SUCCESS',
-      },
-    });
-
-    const paymentsSum = allSuccessfulPayments.reduce((sum, p) => sum + p.amount - (p.unlockFee ?? 0), 0);
+    const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contract.id, tx);
     const newTotalPaid = roundMoney(contract.depositAmount + paymentsSum);
-    const newOutstandingBalance = roundMoney(contract.totalPrice - newTotalPaid);
+    const newOutstandingBalance = principalOutstanding(contract, towardsPrice);
 
     const contractUpdate: Record<string, unknown> = {
       totalPaid: newTotalPaid,
@@ -777,25 +770,9 @@ export async function rebuildContractFromPayments(contractId: string, tx: any): 
     where: { id: contractId },
     select: { status: true, depositAmount: true, totalPrice: true, completedAt: true, penaltyOutstanding: true },
   });
-  const allPayments: Array<{ amount: number; unlockFee: number | null }> = await tx.paymentTransaction.findMany({
-    where: { contractId, status: 'SUCCESS' },
-    select: { amount: true, unlockFee: true },
-  });
-  const paymentsSum = allPayments.reduce((sum, p) => sum + p.amount - (p.unlockFee ?? 0), 0);
+  const { paymentsSum } = await moneyTowardsPrice(contractId, tx);
   const newTotalPaid = roundMoney(contract.depositAmount + paymentsSum);
-  const newOutstandingBalance = roundMoney(contract.totalPrice - newTotalPaid);
-  const isFullyPaid = newOutstandingBalance <= 0.005 && (contract.penaltyOutstanding ?? 0) <= 0.005;
   const notCompleted = contract.status === 'COMPLETED' ? 'ACTIVE' : contract.status;
-
-  await tx.hirePurchaseContract.update({
-    where: { id: contractId },
-    data: {
-      totalPaid: newTotalPaid,
-      outstandingBalance: Math.max(0, isFullyPaid ? 0 : newOutstandingBalance),
-      status: isFullyPaid ? 'COMPLETED' : notCompleted,
-      completedAt: isFullyPaid ? (contract.completedAt ?? new Date()) : null,
-    },
-  });
 
   // Reset and re-apply installments. An unpaid instalment past its due date
   // is OVERDUE again straight away, so allocation and the device see it.
@@ -836,12 +813,21 @@ export async function rebuildContractFromPayments(contractId: string, tx: any): 
   }
 
   const penaltyNowDue = await rebuildPenaltyAllocation(contractId, remaining, tx);
-  if (isFullyPaid && penaltyNowDue > 0.005) {
-    await tx.hirePurchaseContract.update({
-      where: { id: contractId },
-      data: { status: notCompleted, completedAt: null },
-    });
-  }
+
+  // Totals last, once late charges are re-filled: what went to them is not
+  // towards the price.
+  const { towardsPrice } = await moneyTowardsPrice(contractId, tx);
+  const newOutstandingBalance = principalOutstanding(contract, towardsPrice);
+  const isFullyPaid = newOutstandingBalance <= 0.005 && penaltyNowDue <= 0.005;
+  await tx.hirePurchaseContract.update({
+    where: { id: contractId },
+    data: {
+      totalPaid: newTotalPaid,
+      outstandingBalance: Math.max(0, isFullyPaid ? 0 : newOutstandingBalance),
+      status: isFullyPaid ? 'COMPLETED' : notCompleted,
+      completedAt: isFullyPaid ? (contract.completedAt ?? new Date()) : null,
+    },
+  });
 }
 
 // Delete a manual payment entry (Admin only)

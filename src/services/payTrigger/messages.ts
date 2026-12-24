@@ -58,6 +58,7 @@ export interface ContractForMessage {
   contractNumber: string;
   totalPrice: number;
   totalPaid: number;
+  outstandingBalance?: number | null;
   customer?: { firstName: string; lastName: string } | null;
   createdBy?: { firstName: string; lastName: string; phone: string | null } | null;
   installments: Array<{ installmentNo: number; dueDate: Date; amount: number; paidAmount: number; status: string }>;
@@ -89,7 +90,8 @@ export function factsFor(contract: ContractForMessage, now: Date): MessageFacts 
     amount: formatAmount(Math.max(0, owed)),
     dueDate: next ? formatDate(next.dueDate) : '—',
     daysLeft: daysLeft === 0 ? 'today' : daysLeft === 1 ? '1 day' : daysLeft > 1 ? `${daysLeft} days` : `${-daysLeft} day${daysLeft === -1 ? '' : 's'} ago`,
-    balance: formatAmount(Math.max(0, contract.totalPrice - contract.totalPaid)),
+    // The stored balance leaves out money that went to late charges.
+    balance: formatAmount(Math.max(0, contract.outstandingBalance ?? contract.totalPrice - contract.totalPaid)),
     contractNumber: contract.contractNumber,
     agentName: agent ? `${agent.firstName} ${agent.lastName}`.trim() : 'your agent',
     agentPhone: agent?.phone || 'the number on your contract',
@@ -202,6 +204,7 @@ export async function sendPaymentReminders(now = new Date()): Promise<ReminderSu
       contractNumber: true,
       totalPrice: true,
       totalPaid: true,
+      outstandingBalance: true,
       paymentFrequency: true,
       customer: { select: { firstName: true, lastName: true } },
       createdBy: { select: { firstName: true, lastName: true, phone: true } },
@@ -307,6 +310,7 @@ export async function sendDeviceMessage(
           contractNumber: true,
           totalPrice: true,
           totalPaid: true,
+      outstandingBalance: true,
           customer: { select: { firstName: true, lastName: true } },
           createdBy: { select: { firstName: true, lastName: true, phone: true } },
           installments: { select: { installmentNo: true, dueDate: true, amount: true, paidAmount: true, status: true } },

@@ -241,9 +241,10 @@ async function readPosition(contractId: string, client: any = db): Promise<Posit
     },
   });
   if (!contract) throw new RescheduleError('Contract not found', 404);
-  const [payments, penalties, instalments] = await Promise.all([
+  const [payments, penalties, lateChargesPaidAgg, instalments] = await Promise.all([
     client.paymentTransaction.findMany({ where: { contractId, status: 'SUCCESS' }, select: { amount: true, unlockFee: true } }),
     client.penalty.findMany({ where: { contractId, isPaid: false, isWaived: false }, select: { id: true, amount: true, paidAmount: true } }),
+    client.penalty.aggregate({ where: { contractId }, _sum: { paidAmount: true } }),
     client.installmentSchedule.findMany({
       where: { contractId },
       orderBy: { installmentNo: 'asc' },
@@ -251,7 +252,9 @@ async function readPosition(contractId: string, client: any = db): Promise<Posit
     }),
   ]);
   const paymentsSum = roundMoney(payments.reduce((s: number, p: any) => s + p.amount - (p.unlockFee ?? 0), 0));
-  const balance = roundMoney(contract.totalPrice - contract.depositAmount - paymentsSum);
+  // Money that went to late charges is not towards the price.
+  const lateChargesPaid = roundMoney(lateChargesPaidAgg?._sum?.paidAmount ?? 0);
+  const balance = roundMoney(contract.totalPrice - contract.depositAmount - (paymentsSum - lateChargesPaid));
   const lateCharges = roundMoney(penalties.reduce((s: number, p: any) => s + Math.max(0, p.amount - p.paidAmount), 0));
   return { contract, balance, lateCharges, penaltyIds: penalties.map((p: any) => p.id), paymentsSum, instalments };
 }

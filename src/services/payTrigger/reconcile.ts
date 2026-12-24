@@ -77,6 +77,7 @@ async function loadContract(contractId: string) {
       gracePeriodDays: true,
       totalPrice: true,
       totalPaid: true,
+      outstandingBalance: true,
       totalInstallments: true,
       endDate: true,
       approvedAt: true,

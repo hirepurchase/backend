@@ -7,7 +7,7 @@ import { safelyEvaluateManagedDeviceForContract } from './deviceControlPolicySer
 import { settleTemporaryUnlockOnPayment } from './temporaryUnlockService';
 import { applyTemporaryUnlock } from './paidUnlockService';
 import { roundMoney, isMoneyGte } from '../utils/helpers';
-import { allocatePaymentAcrossContract } from './paymentAllocationService';
+import { allocatePaymentAcrossContract, moneyTowardsPrice, principalOutstanding } from './paymentAllocationService';
 import { OWED_PENALTY_WHERE } from './penaltyService';
 import { notifyPayTrigger } from './payTrigger/events';
 
@@ -831,12 +831,9 @@ async function processSuccessfulPayment(payment: any, contract: any): Promise<vo
     remainingAmount = allocation.remaining;
 
     // Recalculate totals from all successful payments to prevent drift
-    const allSuccessfulPayments = await tx.paymentTransaction.findMany({
-      where: { contractId: contract.id, status: 'SUCCESS' },
-    });
-    const paymentsSum = allSuccessfulPayments.reduce((sum: number, p: any) => sum + p.amount - (p.unlockFee ?? 0), 0);
+    const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contract.id, tx);
     const newTotalPaid = roundMoney(contract.depositAmount + paymentsSum);
-    const newOutstandingBalance = roundMoney(contract.totalPrice - newTotalPaid);
+    const newOutstandingBalance = principalOutstanding(contract, towardsPrice);
 
     const contractUpdate: any = {
       totalPaid: newTotalPaid,

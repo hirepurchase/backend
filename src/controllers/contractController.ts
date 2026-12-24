@@ -2612,14 +2612,13 @@ export async function payInstallment(req: AuthenticatedRequest, res: Response): 
       // the same rule processSuccessfulPayment and recordManualPayment apply.
       // Summing installment paidAmount against financeAmount instead silently
       // dropped the deposit and overstated what the customer still owed.
-      const successfulPayments = await prisma.paymentTransaction.findMany({
-        where: { contractId, status: 'SUCCESS' },
-        select: { amount: true, unlockFee: true },
-      });
-      const paymentsSum = successfulPayments.reduce((sum, p) => sum + p.amount - (p.unlockFee ?? 0), 0);
+      const { moneyTowardsPrice, principalOutstanding } = await import('../services/paymentAllocationService');
+      const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contractId, prisma);
       const totalPaid = roundMoneyShared(updatedContract.depositAmount + paymentsSum);
-      const outstandingBalance = roundMoneyShared(updatedContract.totalPrice - totalPaid);
-      const isFullyPaid = outstandingBalance <= 0.005;
+      // Late-charge money is not towards the price, and unpaid late charges
+      // block completion, as on every other payment path.
+      const outstandingBalance = principalOutstanding(updatedContract, towardsPrice);
+      const isFullyPaid = outstandingBalance <= 0.005 && (updatedContract.penaltyOutstanding ?? 0) <= 0.005;
 
       await prisma.hirePurchaseContract.update({
         where: { id: contractId },

@@ -80,3 +80,27 @@ export async function allocatePaymentAcrossContract(params: {
 
   return { remaining, penaltiesPaid };
 }
+
+/**
+ * What a contract has received towards the phone's price: every successful
+ * payment, less unlock fees (the company's charge) and less what went to late
+ * charges (owed on top of the price, not part of it).
+ *
+ * The outstanding balance is the price less the deposit less this. Counting
+ * late-charge money as well let a customer who had paid late charges reach a
+ * zero balance, and complete, while still owing that much on the instalments.
+ */
+export async function moneyTowardsPrice(contractId: string, client: any): Promise<{ paymentsSum: number; lateChargesPaid: number; towardsPrice: number }> {
+  const [payments, penalties] = await Promise.all([
+    client.paymentTransaction.findMany({ where: { contractId, status: 'SUCCESS' }, select: { amount: true, unlockFee: true } }),
+    client.penalty.findMany({ where: { contractId }, select: { paidAmount: true } }),
+  ]);
+  const paymentsSum = roundMoney(payments.reduce((sum: number, p: any) => sum + p.amount - (p.unlockFee ?? 0), 0));
+  const lateChargesPaid = roundMoney(penalties.reduce((sum: number, p: any) => sum + (p.paidAmount ?? 0), 0));
+  return { paymentsSum, lateChargesPaid, towardsPrice: roundMoney(paymentsSum - lateChargesPaid) };
+}
+
+/** Price less deposit less what has been paid towards the price (late charges are separate). */
+export function principalOutstanding(contract: { totalPrice: number; depositAmount: number }, towardsPrice: number): number {
+  return roundMoney(contract.totalPrice - contract.depositAmount - towardsPrice);
+}
