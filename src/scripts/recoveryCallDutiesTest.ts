@@ -24,7 +24,9 @@ import { brokenPromises } from '../services/brokenPromiseService';
 import { customerContacts } from '../services/customerContactsService';
 import { buildCallRows } from '../services/callQueueService';
 import { getCsoCallQueue } from '../controllers/customerServiceController';
-import { listContactAttempts } from '../controllers/contactAttemptController';
+import { getCustomerContactHistory, listContactAttempts } from '../controllers/contactAttemptController';
+import { getAllCustomers, getCustomerById, reverifyCustomerPhones } from '../controllers/customerController';
+import { globalSearch } from '../controllers/searchController';
 import { isRecoveryCaller, supervisesRecoveryCalls } from '../constants/roles';
 
 const TAG = `rc${Date.now()}`;
@@ -38,11 +40,11 @@ async function check(name: string, fn: () => Promise<unknown> | unknown) {
     console.log(`  ✘ ${name}\n      ${err?.message || err}`);
   }
 }
-async function call(handler: (req: any, res: any) => Promise<unknown>, user: { id: string; role: string; permissions: string[] }, query: Record<string, string> = {}) {
+async function call(handler: (req: any, res: any) => Promise<unknown>, user: { id: string; role: string; permissions: string[] }, query: Record<string, string> = {}, params: Record<string, string> = {}) {
   let status = 200;
   let payload: any;
   const res: any = { status(s: number) { status = s; return res; }, json(b: unknown) { payload = b; return res; } };
-  await handler({ user: { email: 'x', ...user }, body: {}, params: {}, query, ip: '127.0.0.1', headers: {} }, res);
+  await handler({ user: { email: 'x', ...user }, body: {}, params, query, ip: '127.0.0.1', headers: {} }, res);
   return { status, body: payload };
 }
 const perms = async (id: string) => effectivePermissions((await prisma.adminUser.findUnique({ where: { id }, include: { role: { include: { permissions: true } } } }))!);
@@ -202,6 +204,40 @@ async function main() {
     await prisma.callAllocation.deleteMany({ where: { day } });
     await assert.rejects(assignFollowUps([{ customerUuid: P1, reason: 'x' }], C.id, early), /08:20/);
   });
+
+  console.log('Looking up any customer (read only)');
+  {
+    const cust = await prisma.customer.findFirst({ where: { id_uuid: P1 }, select: { id: true, membershipId: true, createdById: true } });
+    assert.ok(cust && cust.createdById !== G.id && cust.createdById !== S.id, 'P1 belongs to another agent');
+    // A seller's own-customers view, as a sales agent given recovery calls has.
+    const seller = async (id: string) => ({ id, role: `${TAG}_STAFF`, permissions: [...(await perms(id)), 'VIEW_OWN_CUSTOMERS', 'UPDATE_CUSTOMER'] });
+    await check('a recovery caller opens another agent’s customer, their call history, the list and search', async () => {
+      const u = await seller(G.id);
+      const page = await call(getCustomerById, u, {}, { id: cust!.id });
+      assert.strictEqual(page.status, 200, JSON.stringify(page.body));
+      const hist = await call(getCustomerContactHistory, u, {}, { customerId: cust!.id });
+      assert.strictEqual(hist.status, 200, JSON.stringify(hist.body));
+      const list = await call(getAllCustomers, u, { search: cust!.membershipId, limit: '100' });
+      assert.strictEqual(list.status, 200, JSON.stringify(list.body));
+      assert.ok(JSON.stringify(list.body).includes(cust!.id), 'in the customer list');
+      const found = await call(globalSearch, u, { q: cust!.membershipId });
+      assert.ok((found.body.results ?? []).some((r: any) => JSON.stringify(r).includes(cust!.id)), 'in search');
+    });
+    await check('so does a supervisor', async () => {
+      const page = await call(getCustomerById, await seller(S.id), {}, { id: cust!.id });
+      assert.strictEqual(page.status, 200, JSON.stringify(page.body));
+    });
+    await check('without either duty the same user still sees only their own customers', async () => {
+      const page = await call(getCustomerById, await seller(O.id), {}, { id: cust!.id });
+      assert.strictEqual(page.status, 403);
+      const list = await call(getAllCustomers, await seller(O.id), { search: cust!.membershipId, limit: '100' });
+      assert.ok(!JSON.stringify(list.body).includes(cust!.id));
+    });
+    await check('looking is all: changing another agent’s customer keeps the normal rule', async () => {
+      const r = await call(reverifyCustomerPhones, await seller(G.id), {}, { id: cust!.id });
+      assert.strictEqual(r.status, 403, JSON.stringify(r.body));
+    });
+  }
 
   console.log('Supervisors drawn at random each day');
   const S2 = await mk('SupervisorTwo', staffRole.id);

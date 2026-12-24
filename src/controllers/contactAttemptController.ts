@@ -2,7 +2,7 @@ import { Response } from 'express';
 import prisma from '../config/database';
 import { createAuditLog } from '../services/auditService';
 import { AuthenticatedRequest, AdminUserPayload } from '../types';
-import { resolveCustomerScope, resolveContractScope, scopeAllows, CreatorScope } from '../services/scopeService';
+import { resolveCustomerScope, resolveCustomerViewScope, resolveContractScope, scopeAllows, CreatorScope } from '../services/scopeService';
 import { supervisesRecoveryCalls } from '../constants/roles';
 
 /** Reviewing the call log: a recovery-calls supervisor sees every call; others see their portfolio. */
@@ -314,7 +314,8 @@ export async function getCustomerContactHistory(req: AuthenticatedRequest, res: 
       return;
     }
 
-    const scope = await reviewScope(admin);
+    // Read only: recovery callers and supervisors may see any customer's calls.
+    const scope = await resolveCustomerViewScope(admin);
     if (!scopeAllows(scope, customer.createdById)) {
       res.status(403).json({ error: 'This customer belongs to an agent outside your assigned portfolio' });
       return;

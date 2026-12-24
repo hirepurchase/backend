@@ -8,7 +8,7 @@ import { AuthenticatedRequest, AdminUserPayload, CustomerPayload } from '../type
 import { generateMembershipId, sanitizePhoneNumber, validatePhoneNumber, validateCustomerDateOfBirth } from '../utils/helpers';
 import { uploadToSupabase, deleteFromSupabase, ImageCompressionOptions } from '../services/storageService';
 import { hasPermission, PERMISSIONS } from '../constants/permissions';
-import { resolveCustomerScope, applyCreatorScope, scopeAllows } from '../services/scopeService';
+import { resolveCustomerScope, resolveCustomerViewScope, applyCreatorScope, scopeAllows } from '../services/scopeService';
 import { OWED_PENALTY_WHERE } from '../services/penaltyService';
 import { verifyPhoneName, phoneVerificationMode } from '../services/phoneVerificationService';
 
@@ -203,6 +203,11 @@ async function canViewAnyCustomer(adminUser: AdminUserPayload | undefined, custo
   return scopeAllows(scope, customerCreatedById);
 }
 
+/** Read only: also lets recovery callers and their supervisors open any customer (see resolveCustomerViewScope). */
+async function canReadCustomer(adminUser: AdminUserPayload | undefined, customerCreatedById: string | null | undefined): Promise<boolean> {
+  return scopeAllows(await resolveCustomerViewScope(adminUser), customerCreatedById);
+}
+
 // Create customer (Admin only)
 export async function createCustomer(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
@@ -380,7 +385,7 @@ export async function getAllCustomers(req: AuthenticatedRequest, res: Response):
     // Agents see only customers they registered; customer service officers see
     // those registered by their assigned agents.
     const where: Record<string, unknown> = {};
-    applyCreatorScope(where, await resolveCustomerScope(adminUser));
+    applyCreatorScope(where, await resolveCustomerViewScope(adminUser));
 
     if (search) {
       where.OR = [
@@ -488,7 +493,7 @@ export async function getCustomerById(req: AuthenticatedRequest, res: Response):
     }
 
     const adminUser = req.user as AdminUserPayload;
-    if (!(await canViewAnyCustomer(adminUser, customer.createdById))) {
+    if (!(await canReadCustomer(adminUser, customer.createdById))) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
@@ -527,7 +532,7 @@ export async function getCustomerByMembershipId(req: AuthenticatedRequest, res: 
     }
 
     const adminUser = req.user as AdminUserPayload;
-    if (!(await canViewAnyCustomer(adminUser, customer.createdById))) {
+    if (!(await canReadCustomer(adminUser, customer.createdById))) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
@@ -1055,7 +1060,7 @@ export async function getCustomerStatement(req: AuthenticatedRequest, res: Respo
     }
 
     const adminUser = req.user as AdminUserPayload;
-    if (!(await canViewAnyCustomer(adminUser, customer.createdById))) {
+    if (!(await canReadCustomer(adminUser, customer.createdById))) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }

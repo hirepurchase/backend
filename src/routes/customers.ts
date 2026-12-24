@@ -44,10 +44,12 @@ router.post('/profile/change-password', authenticateCustomer, changeCustomerPass
 // Admin routes for customer management
 router.post('/', authenticateAdmin, requireAnyPermission(PERMISSIONS.CREATE_CUSTOMER), customerUpload, createCustomer);
 router.post('/verify-phone', authenticateAdmin, requireAnyPermission(PERMISSIONS.CREATE_CUSTOMER, PERMISSIONS.UPDATE_CUSTOMER), previewPhoneVerification);
-router.get('/', authenticateAdmin, requireAnyPermission(...CUSTOMER_ACCESS_PERMISSIONS), getAllCustomers);
-router.get('/membership/:membershipId', authenticateAdmin, requireAnyPermission(...CUSTOMER_ACCESS_PERMISSIONS), getCustomerByMembershipId);
-router.get('/:id/statement', authenticateAdmin, requireAnyPermission(...CUSTOMER_ACCESS_PERMISSIONS), getCustomerStatement);
-router.get('/:id', authenticateAdmin, requireAnyPermission(...CUSTOMER_ACCESS_PERMISSIONS), getCustomerById);
+// Recovery callers and their supervisors may look up any customer, whatever their role.
+const CUSTOMER_READ_PERMISSIONS = [...CUSTOMER_ACCESS_PERMISSIONS, PERMISSIONS.MAKE_RECOVERY_CALLS, PERMISSIONS.SUPERVISE_RECOVERY_CALLS];
+router.get('/', authenticateAdmin, requireAnyPermission(...CUSTOMER_READ_PERMISSIONS), getAllCustomers);
+router.get('/membership/:membershipId', authenticateAdmin, requireAnyPermission(...CUSTOMER_READ_PERMISSIONS), getCustomerByMembershipId);
+router.get('/:id/statement', authenticateAdmin, requireAnyPermission(...CUSTOMER_READ_PERMISSIONS), getCustomerStatement);
+router.get('/:id', authenticateAdmin, requireAnyPermission(...CUSTOMER_READ_PERMISSIONS), getCustomerById);
 router.put('/:id', authenticateAdmin, requireAnyPermission(PERMISSIONS.UPDATE_CUSTOMER), customerUpload, updateCustomer);
 router.delete('/:id', authenticateAdmin, requireAnyPermission(PERMISSIONS.DELETE_CUSTOMER), deleteCustomer);
 router.post('/:id/verify-phones', authenticateAdmin, requireAnyPermission(PERMISSIONS.UPDATE_CUSTOMER), reverifyCustomerPhones);

@@ -1,8 +1,9 @@
 import { Response } from 'express';
 import prisma from '../config/database';
 import { AuthenticatedRequest, AdminUserPayload } from '../types';
-import { applyCreatorScope, resolveContractScope, resolveCustomerScope } from '../services/scopeService';
+import { applyCreatorScope, resolveContractScope, resolveCustomerViewScope } from '../services/scopeService';
 import { CUSTOMER_ACCESS_PERMISSIONS, CONTRACT_ACCESS_PERMISSIONS, hasAnyPermission } from '../constants/permissions';
+import { isRecoveryCaller, supervisesRecoveryCalls } from '../constants/roles';
 
 const db = prisma as any;
 const LIMIT = 6;
@@ -38,7 +39,7 @@ export async function globalSearch(req: AuthenticatedRequest, res: Response): Pr
     const results: SearchResult[] = [];
     const isSuper = admin.role === 'SUPER_ADMIN';
 
-    if (isSuper || hasAnyPermission(admin.permissions, CUSTOMER_ACCESS_PERMISSIONS)) {
+    if (isSuper || hasAnyPermission(admin.permissions, CUSTOMER_ACCESS_PERMISSIONS) || isRecoveryCaller(admin) || supervisesRecoveryCalls(admin)) {
       const where: Record<string, unknown> = {
         OR: [
           { AND: words.map((w) => ({ OR: [{ firstName: { contains: w, mode: 'insensitive' } }, { lastName: { contains: w, mode: 'insensitive' } }] })) },
@@ -46,7 +47,7 @@ export async function globalSearch(req: AuthenticatedRequest, res: Response): Pr
           ...(phoneTerm ? [{ phone: { contains: phoneTerm } }] : []),
         ],
       };
-      applyCreatorScope(where, await resolveCustomerScope(admin));
+      applyCreatorScope(where, await resolveCustomerViewScope(admin));
       const customers = await db.customer.findMany({
         where,
         take: LIMIT,

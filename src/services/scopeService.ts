@@ -1,6 +1,7 @@
 import prisma from '../config/database';
 import { AdminUserPayload } from '../types';
 import { hasPermission, PERMISSIONS, PermissionName } from '../constants/permissions';
+import { isRecoveryCaller, supervisesRecoveryCalls } from '../constants/roles';
 
 /**
  * Who a staff user is allowed to see records for, expressed as a filter on the
@@ -117,6 +118,20 @@ export function resolveCustomerScope(admin: AdminUserPayload | undefined): Promi
     PERMISSIONS.VIEW_ASSIGNED_CUSTOMERS,
     PERMISSIONS.VIEW_OWN_CUSTOMERS
   );
+}
+
+/**
+ * Customers a user may look at, read only. Recovery callers and recovery-call
+ * supervisors are given calls about any customer each morning, whatever their
+ * role, so they may find any customer and open their page, statement and call
+ * history. Anything that changes a customer, sends them messages or acts on a
+ * contract keeps resolveCustomerScope / resolveContractScope.
+ */
+export function resolveCustomerViewScope(admin: AdminUserPayload | undefined): Promise<CreatorScope> {
+  if (admin && (isRecoveryCaller(admin) || supervisesRecoveryCalls(admin))) {
+    return Promise.resolve({ mode: 'all' });
+  }
+  return resolveCustomerScope(admin);
 }
 
 export function resolveContractScope(admin: AdminUserPayload | undefined): Promise<CreatorScope> {
