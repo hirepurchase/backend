@@ -11,7 +11,8 @@ import {
 import { buildCallRows } from '../services/callQueueService';
 import { officerAllocations } from '../services/callAllocationService';
 import { reviewFilter } from '../services/welcomeCallService';
-import { CUSTOMER_SERVICE_ROLE } from '../constants/roles';
+import { isRecoveryCaller } from '../constants/roles';
+import { customerContacts } from '../services/customerContactsService';
 
 function startOfToday(): Date {
   const now = new Date();
@@ -132,7 +133,7 @@ export async function getCsoCallQueue(req: AuthenticatedRequest, res: Response):
 
     // Customer service work from the calls shared to them this morning;
     // everyone else (administrators, leaders) sees the calls in their scope.
-    if (admin.role === CUSTOMER_SERVICE_ROLE) {
+    if (isRecoveryCaller(admin)) {
       const { day, allocations } = await officerAllocations(admin.id);
       // A customer leaves the list once their call is logged, and comes back in
       // tomorrow's share if they still need one. A call that did not reach
@@ -165,6 +166,8 @@ export async function getCsoCallQueue(req: AuthenticatedRequest, res: Response):
           return row ? { ...row, allocation: { kind: a.kind, reason: a.reason, retry: a.retry } } : null;
         })
         .filter(Boolean) as any[];
+      const sharedContacts = await customerContacts(rows.map((r) => r.customer.uuid));
+      for (const r of rows) r.contacts = sharedContacts.get(r.customer.uuid) ?? null;
       res.json({
         mode: 'SHARED',
         day,
@@ -187,6 +190,8 @@ export async function getCsoCallQueue(req: AuthenticatedRequest, res: Response):
     applyCreatorScope(where, scope);
 
     const rows = await buildCallRows(where, (issue) => scopeAllows(scope, issue.createdById));
+    const contacts = await customerContacts(rows.map((r) => r.customer.uuid));
+    for (const r of rows) r.contacts = contacts.get(r.customer.uuid) ?? null;
 
     res.json({
       count: rows.length,
@@ -218,7 +223,7 @@ export async function getDueFollowUps(req: AuthenticatedRequest, res: Response):
     // Customer service: the follow-ups they arranged, and those of the
     // customers shared to them today — not a portfolio of agents.
     let whose: Record<string, unknown> = Object.keys(customerWhere).length > 0 ? { customer: customerWhere } : {};
-    if (admin.role === CUSTOMER_SERVICE_ROLE) {
+    if (isRecoveryCaller(admin)) {
       const { allocations } = await officerAllocations(admin.id);
       whose = { OR: [{ officerId: admin.id }, { customerId_uuid: { in: allocations.map((a) => a.customerUuid) } }] };
     }
@@ -344,7 +349,7 @@ export async function getCsoDashboard(req: AuthenticatedRequest, res: Response):
 
     // Customer service work from this morning's shared calls.
     let todaysCalls: { day: string | null; total: number; called: number; byKind: Record<string, number> } | null = null;
-    if (admin.role === CUSTOMER_SERVICE_ROLE) {
+    if (isRecoveryCaller(admin)) {
       const { day, allocations } = await officerAllocations(admin.id);
       const byKind: Record<string, number> = {};
       for (const a of allocations) byKind[a.kind] = (byKind[a.kind] ?? 0) + 1;

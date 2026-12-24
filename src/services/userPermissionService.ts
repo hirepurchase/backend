@@ -6,12 +6,19 @@ import { PERMISSIONS, PermissionName, toPermissionNames } from '../constants/per
  *
  * Kept to a short list on purpose: a role is still where most access comes
  * from, and a grant is for one capability that does not follow job titles —
- * welcome (activation) calls, which any member of staff may be asked to make.
+ * welcome (activation) calls, recovery calls and supervising them, which any
+ * member of staff may be asked to do.
  */
-export const GRANTABLE_PERMISSIONS: readonly PermissionName[] = [PERMISSIONS.VERIFY_CUSTOMER];
+export const GRANTABLE_PERMISSIONS: readonly PermissionName[] = [
+  PERMISSIONS.VERIFY_CUSTOMER,
+  PERMISSIONS.MAKE_RECOVERY_CALLS,
+  PERMISSIONS.SUPERVISE_RECOVERY_CALLS,
+];
 
 export const GRANTABLE_LABELS: Record<string, string> = {
   [PERMISSIONS.VERIFY_CUSTOMER]: 'Welcome / activation calls',
+  [PERMISSIONS.MAKE_RECOVERY_CALLS]: 'Recovery calls',
+  [PERMISSIONS.SUPERVISE_RECOVERY_CALLS]: 'Recovery calls supervisor',
 };
 
 /** The user's individual grants. Empty on any error, so a login never fails over them. */

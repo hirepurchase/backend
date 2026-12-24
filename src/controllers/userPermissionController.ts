@@ -13,6 +13,7 @@ export async function getExtraPermissions(req: AuthenticatedRequest, res: Respon
     });
     if (!user) return res.status(404).json({ error: 'User not found' });
     const fromRole = new Set(user.role.permissions.map((p) => p.name));
+    if (user.role.name === 'CUSTOMER_SERVICE') fromRole.add('MAKE_RECOVERY_CALLS');
     res.json({
       granted: await grantedPermissions(user.id),
       available: GRANTABLE_PERMISSIONS.map((p) => ({ permission: p, label: GRANTABLE_LABELS[p] ?? p, fromRole: fromRole.has(p) })),

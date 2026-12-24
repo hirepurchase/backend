@@ -1,8 +1,9 @@
 import prisma from '../../config/database';
-import { CLUSTER_AGENT_ROLE, CUSTOMER_SERVICE_ROLE } from '../../constants/roles';
+import { CLUSTER_AGENT_ROLE } from '../../constants/roles';
 import { computeIndicators, currentMonth, monthRange, MonthRange } from '../clusterScorecard/indicators';
 import { computeSellerKpis, Measured } from './agent';
 import { computeCsoKpis } from './cso';
+import { customerServiceOfficerIds } from '../callAllocationService';
 import { KPI_DEFINITIONS, KpiGroup, KpiUnit, definitionFor } from './definitions';
 
 /**
@@ -222,7 +223,8 @@ export async function teamCards(month: string, leaderIds?: string[]): Promise<Kp
 
 export async function csoCards(month: string, ids?: string[]): Promise<KpiCard[]> {
   const info = monthInfo(month);
-  const list = await people(ids ? { id: { in: ids } } : { isActive: true, role: { name: CUSTOMER_SERVICE_ROLE } });
+  // Everyone who makes recovery calls: customer service, and anyone given the duty.
+  const list = await people({ id: { in: ids ?? (await customerServiceOfficerIds()) } });
   const [measured, targets] = await Promise.all([computeCsoKpis(info.range, list.map((p) => p.id)), getTargets()]);
   return list.map((p) => card('CSO', p, measured.get(p.id) ?? {}, targets.CSO, info));
 }

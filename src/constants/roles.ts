@@ -29,6 +29,18 @@ export const CLUSTER_SUPERVISABLE_ROLES = ['AGENT', 'SALES_AGENT'] as const;
 export const CLUSTER_AGENT_ROLE = 'CLUSTER_AGENT';
 export const CUSTOMER_SERVICE_ROLE = 'CUSTOMER_SERVICE';
 
+/**
+ * Who works from the morning's shared recovery calls: customer service by
+ * role, and anyone given the recovery-calls duty on their own.
+ */
+export function isRecoveryCaller(user: { role?: string | null; permissions?: readonly string[] | null } | undefined | null): boolean {
+  return !!user && (user.role === CUSTOMER_SERVICE_ROLE || !!user.permissions?.includes('MAKE_RECOVERY_CALLS'));
+}
+
+export function supervisesRecoveryCalls(user: { permissions?: readonly string[] | null } | undefined | null): boolean {
+  return !!user?.permissions?.includes('SUPERVISE_RECOVERY_CALLS');
+}
+
 export function isSellingAgentRole(role: string | undefined | null): boolean {
   return !!role && (SELLING_AGENT_ROLES as readonly string[]).includes(role);
 }

@@ -56,6 +56,8 @@ async function call(handler: (req: any, res: any) => Promise<unknown>, user: { i
 async function main() {
   // Customer service accounts from earlier runs would join today's share; keep only this run's active.
   await prisma.adminUser.updateMany({ where: { role: { name: 'CUSTOMER_SERVICE' }, NOT: { lastName: TAG } }, data: { isActive: false } });
+  // Recovery calls can also be given to one person: start with no one else holding them.
+  await prisma.adminUserPermission.deleteMany({ where: { permission: { in: ['MAKE_RECOVERY_CALLS', 'SUPERVISE_RECOVERY_CALLS'] } } });
   await prisma.callAllocation.deleteMany({});
 
   const perm = await prisma.permission.upsert({ where: { name: 'VERIFY_CUSTOMER' }, create: { name: 'VERIFY_CUSTOMER' }, update: {} });

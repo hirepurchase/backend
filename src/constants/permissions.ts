@@ -54,6 +54,9 @@ export const PERMISSIONS = {
   APPROVE_TEMPORARY_UNLOCK: 'APPROVE_TEMPORARY_UNLOCK',
   VIEW_TEMPORARY_UNLOCKS: 'VIEW_TEMPORARY_UNLOCKS',
   MANAGE_ANNOUNCEMENTS: 'MANAGE_ANNOUNCEMENTS',
+  // Given to one person at a time (see userPermissionService), not by role.
+  MAKE_RECOVERY_CALLS: 'MAKE_RECOVERY_CALLS',
+  SUPERVISE_RECOVERY_CALLS: 'SUPERVISE_RECOVERY_CALLS',
 } as const;
 
 export type PermissionName = typeof PERMISSIONS[keyof typeof PERMISSIONS];
@@ -132,6 +135,8 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
   { name: PERMISSIONS.APPROVE_TEMPORARY_UNLOCK, description: 'Approve or reject temporary unlock requests', category: 'Contracts', scope: 'action' },
   { name: PERMISSIONS.VIEW_TEMPORARY_UNLOCKS, description: 'View temporary unlock requests and their outcomes', category: 'Contracts', scope: 'all' },
   { name: PERMISSIONS.MANAGE_ANNOUNCEMENTS, description: 'Post and manage staff announcements shown to agents and CSOs on login', category: 'Administration', scope: 'action' },
+  { name: PERMISSIONS.MAKE_RECOVERY_CALLS, description: 'Recovery calls: get an equal share of each morning\u2019s recovery and reminder calls, as customer service do', category: 'Customers', scope: 'action' },
+  { name: PERMISSIONS.SUPERVISE_RECOVERY_CALLS, description: 'Recovery calls supervisor: see every caller\u2019s calls and the calls they log, and move calls between callers', category: 'Customers', scope: 'action' },
 ];
 
 // Who may reach a customer endpoint at all. What they actually see is decided

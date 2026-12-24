@@ -63,6 +63,9 @@ export async function seedPermissionsAndRoles(prisma: PrismaClient): Promise<See
     // Assigning agents to officers is a super-admin function.
     PERMISSIONS.MANAGE_CSO_ASSIGNMENTS,
     PERMISSIONS.MANAGE_CLUSTER_ASSIGNMENTS,
+    // Recovery-call duties are given to one person at a time, never to every admin.
+    PERMISSIONS.MAKE_RECOVERY_CALLS,
+    PERMISSIONS.SUPERVISE_RECOVERY_CALLS,
     PERMISSIONS.REQUEST_TEMPORARY_UNLOCK,
     PERMISSIONS.APPROVE_TEMPORARY_UNLOCK,
     // ADMIN already sees every customer/contract via VIEW_CUSTOMERS and

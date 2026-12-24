@@ -2,7 +2,13 @@ import { Response } from 'express';
 import prisma from '../config/database';
 import { createAuditLog } from '../services/auditService';
 import { AuthenticatedRequest, AdminUserPayload } from '../types';
-import { resolveCustomerScope, resolveContractScope, scopeAllows } from '../services/scopeService';
+import { resolveCustomerScope, resolveContractScope, scopeAllows, CreatorScope } from '../services/scopeService';
+import { supervisesRecoveryCalls } from '../constants/roles';
+
+/** Reviewing the call log: a recovery-calls supervisor sees every call; others see their portfolio. */
+function reviewScope(admin: AdminUserPayload): Promise<CreatorScope> {
+  return supervisesRecoveryCalls(admin) ? Promise.resolve({ mode: 'all' }) : resolveCustomerScope(admin);
+}
 import { isSharedTo } from '../services/callAllocationService';
 
 const PURPOSES = ['VERIFICATION', 'COLLECTION', 'FOLLOW_UP', 'OTHER'];
@@ -182,7 +188,7 @@ export async function listContactAttempts(req: AuthenticatedRequest, res: Respon
     const admin = req.user as AdminUserPayload;
     const { page = 1, limit = 20, purpose, outcome, officerId, contractId, search, from, to } = req.query;
 
-    const scope = await resolveCustomerScope(admin);
+    const scope = await reviewScope(admin);
     const where: Record<string, unknown> = {};
 
     // Filter through the customer relation, since the attempt itself carries no
@@ -308,7 +314,7 @@ export async function getCustomerContactHistory(req: AuthenticatedRequest, res: 
       return;
     }
 
-    const scope = await resolveCustomerScope(admin);
+    const scope = await reviewScope(admin);
     if (!scopeAllows(scope, customer.createdById)) {
       res.status(403).json({ error: 'This customer belongs to an agent outside your assigned portfolio' });
       return;
