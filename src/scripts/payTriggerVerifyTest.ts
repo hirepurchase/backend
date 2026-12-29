@@ -26,6 +26,7 @@ process.env.PAYTRIGGER_CANARY_CONTRACTS = '';
 const held = new Map<string, number>();
 const rejected = new Set<string>(); // IMEIs the mock refuses (blacklist, 50078)
 const calls: string[] = [];
+const repays: any[] = []; // updateRepayInfo bodies (lock dates sent)
 
 const mock = http.createServer((req, res) => {
   let body = '';
@@ -55,7 +56,7 @@ const mock = http.createServer((req, res) => {
       return reply({ code: 200, message: 'Success', data: { imei: json.imei, mobileStatus: 1000, lockState: 3000, apkVersion: '2.2.7.001', lastConnectTime: Math.floor(Date.now() / 1000) } });
     }
     if (req.url?.endsWith('/model/v1/get')) return reply({ code: 200, message: 'Success', data: { brandName: 'TECNO' } });
-    if (req.url?.endsWith('/lock/v1/updateRepayInfo')) return reply({ code: 200, message: 'Success' });
+    if (req.url?.endsWith('/lock/v1/updateRepayInfo')) { repays.push(json); return reply({ code: 200, message: 'Success' }); }
     return reply({ code: 200, message: 'Success', data: [] });
   });
 });
@@ -207,6 +208,46 @@ async function main() {
     assert.ok(resent >= 1, `${resent} re-sent`);
     assert.ok(held.has(sim.serialNumber), 'mock PayTrigger now holds it');
     assert.strictEqual((await info(sim.id, product.id)).needsEnrolment, false, 'confirmed after');
+  });
+
+  console.log('Stock phone PayTrigger still holds open');
+  const { lockStockPhoneIfOpen } = await import('../services/payTrigger/reconcile');
+  const open = await stock();
+  held.set(open.serialNumber, 3000);
+  const openDevice = await prisma.payTriggerDevice.create({
+    data: { inventoryItemId: open.id, imei: open.serialNumber, orderRef: open.id, enrollmentStatus: 'ACTIVE', providerExpiresAt: new Date(Date.now() + 8 * 86400_000) },
+  });
+  const sentFor = (i: string) => repays.filter((r) => r.imei === i);
+  await check('verify locks a stock phone whose lock date is still ahead, with its stock order number', async () => {
+    const before = Date.now();
+    const v = await admin.verifyDevice(openDevice.id, 'tester');
+    assert.match(v.message, /was locked/, v.message);
+    const sent = sentFor(open.serialNumber);
+    assert.strictEqual(sent.length, 1);
+    const at = Number(sent[0].nextRepayTime) * 1000;
+    assert.ok(at >= before && at <= Date.now() + 90_000, `lock date ${new Date(at).toISOString()} is about a minute away`);
+    assert.strictEqual(sent[0].orderNum, open.id);
+    const d = await prisma.payTriggerDevice.findUniqueOrThrow({ where: { id: openDevice.id } });
+    assert.ok(d.providerExpiresAt && d.providerExpiresAt.getTime() <= Date.now() + 90_000);
+  });
+  await check('once locked, it is not sent again', async () => {
+    await admin.verifyDevice(openDevice.id, 'tester');
+    assert.strictEqual((await lockStockPhoneIfOpen(openDevice.id)).sent, false);
+    assert.strictEqual(sentFor(open.serialNumber).length, 1);
+  });
+  await check('a stock phone already locked, and a phone on a contract, are left alone', async () => {
+    const locked = await stock();
+    const lockedDevice = await prisma.payTriggerDevice.create({ data: { inventoryItemId: locked.id, imei: locked.serialNumber, enrollmentStatus: 'ACTIVE' } });
+    assert.strictEqual((await lockStockPhoneIfOpen(lockedDevice.id)).sent, false);
+    const taken = (await prisma.payTriggerDevice.findMany({ where: { contractId: { not: null } }, select: { contractId: true } })).map((x) => x.contractId!);
+    const contract = await prisma.hirePurchaseContract.findFirst({ where: { status: 'ACTIVE', id: { notIn: taken } }, select: { id: true } });
+    if (contract) {
+      const sold = await stock();
+      const soldDevice = await prisma.payTriggerDevice.create({ data: { inventoryItemId: sold.id, imei: sold.serialNumber, contractId: contract.id, enrollmentStatus: 'ACTIVE', providerExpiresAt: new Date(Date.now() + 8 * 86400_000) } });
+      assert.strictEqual((await lockStockPhoneIfOpen(soldDevice.id)).sent, false);
+      await prisma.payTriggerDevice.update({ where: { id: soldDevice.id }, data: { contractId: null, enrollmentStatus: 'REMOVED' } });
+    }
+    assert.strictEqual(sentFor(locked.serialNumber).length, 0);
   });
 
   console.log(failures ? `\n${failures} check(s) failed` : '\nAll verify / re-enrol checks passed');

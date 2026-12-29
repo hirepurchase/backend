@@ -3,7 +3,7 @@ import prisma from '../../config/database';
 import * as client from './client';
 import { describeCode } from './errors';
 import { enqueue } from './events';
-import { applyLockState, reconcileContract, sendUnlinkedMessage } from './reconcile';
+import { applyLockState, lockStockPhoneIfOpen, reconcileContract, sendUnlinkedMessage } from './reconcile';
 import { releaseDevice } from './sweep';
 import { getPayTriggerSettings } from './settings';
 import { addTranssionContract } from './registry';
@@ -379,7 +379,10 @@ export async function verifyDevice(deviceId: string, actorId: string) {
     message = 'Enrolled and active on PayTrigger.';
     if (device.contractId) enqueue(device.contractId, 'ADMIN_RECONCILE').catch(() => undefined);
     else {
-      // Active with no contract: it is locked, so make sure its screen says why.
+      // Active with no contract: it must be locked, and its screen must say why.
+      const lock = await lockStockPhoneIfOpen(deviceId, actorId);
+      if (lock.sent) message += ' It has no contract but PayTrigger still held it open, so it was locked.';
+      else if (lock.error) message += ` It has no contract and is still open: the lock was not accepted (${lock.error}).`;
       const text = await sendUnlinkedMessage(deviceId);
       if (text.sent) message += ' It has no contract, so the "no contract" message was sent to its lock screen.';
       else if (text.upToDate) message += ' It has no contract; its lock screen already carries the "no contract" message.';

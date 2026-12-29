@@ -3,7 +3,7 @@ import { OWED_PENALTY_WHERE } from '../penaltyService';
 import { TEMPORARY_UNLOCK_STATUS } from '../temporaryUnlockService';
 import * as client from './client';
 import { PAYTRIGGER_APP_PACKAGE, PAYTRIGGER_CURRENCY } from './config';
-import { decide, Decision } from './decide';
+import { decide, Decision, LOCK_NOW_LEAD_MS } from './decide';
 import { enqueue, eventStats, EventReason, UNLOCK_REASONS } from './events';
 import { recordDeferredLock, runCommand } from './commands';
 import { addTranssionContract, removeTranssionContract } from './registry';
@@ -400,6 +400,46 @@ export async function sendUnlinkedMessage(deviceId: string): Promise<{ sent: boo
   });
   if (res.status !== 'SUCCEEDED') return { sent: false, error: res.error || 'PayTrigger did not accept the lock-screen message.' };
   await prisma.payTriggerDevice.update({ where: { id: device.id }, data: { holdMessageShown: false, lockMessageKey: message.key } });
+  return { sent: true };
+}
+
+/**
+ * A phone with no contract stays locked like any unsold stock. One that
+ * PayTrigger still holds open, because it was taken off a contract while its
+ * lock date was ahead (a contract made on the wrong phone, 29 Dec 2026), is
+ * given a lock date a minute from now: PayTrigger has no direct lock call.
+ * Only for active phones; a phone not yet switched on locks itself on
+ * activation.
+ */
+export async function lockStockPhoneIfOpen(deviceId: string, actorId?: string | null, now: Date = new Date()): Promise<{ sent: boolean; error?: string }> {
+  const device = await prisma.payTriggerDevice.findUnique({ where: { id: deviceId } });
+  if (!device || device.contractId || device.enrollmentStatus !== 'ACTIVE') return { sent: false };
+  if (!device.providerExpiresAt || device.providerExpiresAt.getTime() <= now.getTime() + LOCK_NOW_LEAD_MS) return { sent: false };
+  const nextRepayTime = new Date(now.getTime() + LOCK_NOW_LEAD_MS);
+  const res = await runCommand({
+    device,
+    contract: null,
+    actorId,
+    type: 'LOCK',
+    fingerprint: `stock-lock:${now.toISOString().slice(0, 10)}`,
+    payload: { nextRepayTime: nextRepayTime.toISOString(), reason: 'No active contract: locked like unsold stock.' },
+    repeat: true,
+    send: () =>
+      client.updateRepayInfo({
+        imei: device.imei,
+        deviceTag: device.deviceTag,
+        nextRepayTime,
+        // Back to the stock reference it was enrolled with, not the old contract's number.
+        orderNum: device.orderRef ?? device.inventoryItemId,
+        currencyType: PAYTRIGGER_CURRENCY,
+        description: 'No active contract',
+      }),
+  });
+  if (res.status !== 'SUCCEEDED') return { sent: false, error: res.error || 'PayTrigger did not accept the lock.' };
+  await prisma.payTriggerDevice.update({
+    where: { id: device.id },
+    data: { providerExpiresAt: nextRepayTime, scheduleExpiresAt: null, committedState: 'PENDING', lastError: null },
+  });
   return { sent: true };
 }
 

@@ -1,7 +1,7 @@
 import prisma from '../../config/database';
 import * as client from './client';
 import { runCommand } from './commands';
-import { applyLockState, reconcileContract, syncUnlinkedMessage } from './reconcile';
+import { applyLockState, lockStockPhoneIfOpen, reconcileContract, syncUnlinkedMessage } from './reconcile';
 import { refreshTranssionContracts, removeTranssionContract } from './registry';
 import { getPayTriggerSettings } from './settings';
 import { logAction } from './log';
@@ -36,6 +36,7 @@ export interface SweepSummary {
   reEnrolled?: number;
   reminders?: ReminderSummary;
   unlinkedMessages?: number;
+  stockRelocked?: number;
 }
 
 export async function runMorningSweep(): Promise<SweepSummary> {
@@ -94,11 +95,15 @@ export async function runMorningSweep(): Promise<SweepSummary> {
   // 4. Status reads for phones near a lock date or waiting on confirmation.
   summary.statusReads = await readStatusesNeeded();
 
-  // 4b. Active phones with no contract: make sure their lock screen says so.
+  // 4b. Active phones with no contract: locked like unsold stock, and their lock screen says so.
   try {
     summary.unlinkedMessages = 0;
+    summary.stockRelocked = 0;
     const loose = await prisma.payTriggerDevice.findMany({ where: { enrollmentStatus: 'ACTIVE', contractId: null }, select: { id: true } });
-    for (const { id } of loose) if (await syncUnlinkedMessage(id)) summary.unlinkedMessages++;
+    for (const { id } of loose) {
+      if ((await lockStockPhoneIfOpen(id)).sent) summary.stockRelocked++;
+      if (await syncUnlinkedMessage(id)) summary.unlinkedMessages++;
+    }
   } catch (err) {
     summary.errors++;
     console.error('PayTrigger sweep: no-contract messages failed', err);
