@@ -12,7 +12,8 @@ import {
   requestTemporaryUnlock,
   TemporaryUnlockError,
 } from '../services/paidUnlockService';
-import { postRecordedPayment, sendCustomerPrompt } from './paymentController';
+import { sendCustomerPrompt } from './paymentController';
+import { createAndPostPayment } from '../services/paymentPosting';
 
 /**
  * Paid temporary unlock for customers (the app) and for staff taking cash at
@@ -199,25 +200,22 @@ export async function takeCashForTemporaryUnlock(req: AuthenticatedRequest, res:
 
     // A cash payment under the unlock's own reference: posting it is what
     // opens the window (applyTemporaryUnlock inside the payment posting).
-    const payment = await prisma.paymentTransaction.create({
-      data: {
-        transactionRef: clientReference,
-        contractId: ctx.contract.id,
-        customerId_uuid: ctx.contract.customerId_uuid,
-        amount: option.total,
-        unlockFee: option.fee,
-        paymentMethod: 'CASH',
-        status: 'SUCCESS',
-        paymentDate: new Date(),
-        metadata: JSON.stringify({
-          recordedBy: ctx.admin.id,
-          notes: `Temporary unlock: ${option.percent}% of overdue for ${option.hours} hours${option.fee > 0 ? `, incl. GHS ${option.fee.toFixed(2)} charge` : ''}`,
-          isManual: true,
-          temporaryUnlock: { percent: option.percent, hours: option.hours, fee: option.fee },
-        }),
-      },
+    // Recorded and posted in one step, so a failure leaves no half-recorded cash.
+    const payment = await createAndPostPayment({
+      transactionRef: clientReference,
+      contractId: ctx.contract.id,
+      customerId_uuid: ctx.contract.customerId_uuid,
+      amount: option.total,
+      unlockFee: option.fee,
+      paymentMethod: 'CASH',
+      paymentDate: new Date(),
+      metadata: JSON.stringify({
+        recordedBy: ctx.admin.id,
+        notes: `Temporary unlock: ${option.percent}% of overdue for ${option.hours} hours${option.fee > 0 ? `, incl. GHS ${option.fee.toFixed(2)} charge` : ''}`,
+        isManual: true,
+        temporaryUnlock: { percent: option.percent, hours: option.hours, fee: option.fee },
+      }),
     });
-    await postRecordedPayment(payment.id);
 
     await createAuditLog({
       userId: ctx.admin.id,

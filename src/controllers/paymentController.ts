@@ -17,8 +17,8 @@ import {
 import { AdminUserPayload, AuthenticatedRequest, WebhookPayload } from '../types';
 import { validateWebhookRequest } from '../utils/callbackSecurity';
 import { generateTransactionRef, sanitizePhoneNumber, validatePhoneNumber, roundMoney, isMoneyGte } from '../utils/helpers';
-import { allocatePaymentAcrossContract, moneyTowardsPrice, principalOutstanding } from '../services/paymentAllocationService';
-import { rebuildPenaltyAllocation, OWED_PENALTY_WHERE } from '../services/penaltyService';
+import { moneyTowardsPrice, principalOutstanding } from '../services/paymentAllocationService';
+import { rebuildPenaltyAllocation } from '../services/penaltyService';
 
 /**
  * The most a customer can pay on a contract: the remaining price plus any
@@ -36,7 +36,6 @@ import { hasPermission, PERMISSIONS } from '../constants/permissions';
 import { safelyEvaluateManagedDeviceForContract } from '../services/deviceControlPolicyService';
 import { settleTemporaryUnlockOnPayment } from '../services/temporaryUnlockService';
 import {
-  applyTemporaryUnlock,
   formatPeriod,
   formatShortDateTime,
   getTemporaryUnlockOffer,
@@ -62,6 +61,7 @@ import {
   openUssdRemittance,
 } from '../services/agentDepositUssdService';
 import { notifyPayTrigger } from '../services/payTrigger/events';
+import { claimAndPostPayment, createAndPostPayment, postRecordedPayment } from '../services/paymentPosting';
 import {
   gatewayFor,
   paymentMethodFor,
@@ -296,21 +296,18 @@ export async function getPaymentStatus(req: AuthenticatedRequest, res: Response)
       const statusCheck = await checkPaymentStatus(transactionRef);
 
       if (statusCheck.status !== 'PENDING') {
-        // Update payment status
-        await prisma.paymentTransaction.update({
-          where: { id: payment.id },
-          data: {
-            status: statusCheck.status,
-            paymentDate: statusCheck.status === 'SUCCESS' ? new Date() : null,
-          },
-        });
-
-        // If successful, process the payment
+        // A success is marked and posted in one step, and only by whichever
+        // of this check and the gateway's callback claims it first.
         if (statusCheck.status === 'SUCCESS') {
-          await processSuccessfulPayment(payment.id);
+          await claimAndPostPayment(payment.id, { from: ['PENDING'], data: { paymentDate: new Date() } });
+        } else {
+          await prisma.paymentTransaction.updateMany({
+            where: { id: payment.id, status: 'PENDING' },
+            data: { status: statusCheck.status, paymentDate: null },
+          });
         }
 
-        payment.status = statusCheck.status;
+        payment.status = (await prisma.paymentTransaction.findUnique({ where: { id: payment.id }, select: { status: true } }))?.status ?? statusCheck.status;
       }
     }
 
@@ -383,32 +380,27 @@ export async function handlePaymentWebhook(req: Request, res: Response): Promise
       }
     })();
 
-    const updatedPayment = await prisma.paymentTransaction.updateMany({
-      where: {
-        id: payment.id,
-        // Never a reversed payment: it stays reversed.
-        status: { in: ['PENDING', 'FAILED'] },
-      },
-      data: {
-        status: payload.status,
-        externalRef: payload.externalRef || payment.externalRef,
-        paymentDate: payload.status === 'SUCCESS' ? new Date() : null,
-        metadata: JSON.stringify({
-          ...metadata,
-          webhookReceived: new Date().toISOString(),
-          webhookPayload: payload,
-        }),
-      },
-    });
+    const changes = {
+      externalRef: payload.externalRef || payment.externalRef,
+      metadata: JSON.stringify({
+        ...metadata,
+        webhookReceived: new Date().toISOString(),
+        webhookPayload: payload,
+      }),
+    };
+    // Never a reversed payment: it stays reversed. A success is marked and
+    // posted in one step (see paymentPosting).
+    const changed =
+      payload.status === 'SUCCESS'
+        ? await claimAndPostPayment(payment.id, { from: ['PENDING', 'FAILED'], data: { ...changes, paymentDate: new Date() } })
+        : (await prisma.paymentTransaction.updateMany({
+            where: { id: payment.id, status: { in: ['PENDING', 'FAILED'] } },
+            data: { ...changes, status: payload.status, paymentDate: null },
+          })).count > 0;
 
-    if (updatedPayment.count === 0) {
+    if (!changed) {
       res.json({ received: true, duplicate: true });
       return;
-    }
-
-    // Process successful payment
-    if (payload.status === 'SUCCESS') {
-      await processSuccessfulPayment(payment.id);
     }
 
     await createAuditLog({
@@ -428,103 +420,14 @@ export async function handlePaymentWebhook(req: Request, res: Response): Promise
   }
 }
 
-// Process successful payment
 // Exported so the allocation order can be tested against a real contract
 // rather than a reimplementation of it — the order is what strands customers
 // behind a lock screen when it is wrong.
 export async function processSuccessfulPaymentForTest(paymentId: string): Promise<void> {
-  return processSuccessfulPayment(paymentId);
+  return postRecordedPayment(paymentId);
 }
 
-/**
- * Post a payment already saved as SUCCESS — allocate it, update the contract,
- * open any paid unlock it was for and judge the device. For callers outside
- * this file that record money themselves (cash for a temporary unlock).
- */
-export async function postRecordedPayment(paymentId: string): Promise<void> {
-  return processSuccessfulPayment(paymentId);
-}
-
-async function processSuccessfulPayment(paymentId: string): Promise<void> {
-  const payment = await prisma.paymentTransaction.findUnique({
-    where: { id: paymentId },
-    include: {
-      contract: {
-        include: {
-          installments: {
-            where: {
-              status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
-            },
-            orderBy: { installmentNo: 'asc' },
-          },
-          penalties: {
-            where: OWED_PENALTY_WHERE,
-          },
-        },
-      },
-    },
-  });
-
-  if (!payment || !payment.contract) return;
-
-  // An unlock's charge is the company's fee, not money towards the contract.
-  let remainingAmount = roundMoney(payment.amount - (payment.unlockFee ?? 0));
-  const contract = payment.contract;
-
-  await prisma.$transaction(async (tx) => {
-    const allocation = await allocatePaymentAcrossContract({
-      contractId: contract.id,
-      installments: contract.installments,
-      amount: remainingAmount,
-      tx,
-    });
-    remainingAmount = allocation.remaining;
-
-    // Update contract totals
-    // CORRECTED LOGIC: totalPaid = deposit + sum of all successful payments
-    const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contract.id, tx);
-    const newTotalPaid = roundMoney(contract.depositAmount + paymentsSum);
-    const newOutstandingBalance = principalOutstanding(contract, towardsPrice);
-
-    const contractUpdate: Record<string, unknown> = {
-      totalPaid: newTotalPaid,
-      outstandingBalance: Math.max(0, newOutstandingBalance),
-    };
-
-    // Penalties are part of what the customer owes, but they are not part of
-    // totalPrice, so a contract could reach a zero balance and complete with
-    // them still unpaid — releasing the device and transferring ownership,
-    // which is the only leverage to collect them. Read after allocation, which
-    // may have just cleared them.
-    const penaltyOutstanding = (await tx.hirePurchaseContract.findUnique({
-      where: { id: contract.id },
-      select: { penaltyOutstanding: true },
-    }))?.penaltyOutstanding ?? 0;
-
-    // Check if fully paid (within half a cent, to absorb rounding drift)
-    if (newOutstandingBalance <= 0.005 && penaltyOutstanding <= 0.005) {
-      contractUpdate.status = 'COMPLETED';
-      contractUpdate.outstandingBalance = 0;
-      // Keep the original completion date if it was already completed
-      contractUpdate.completedAt = contract.completedAt ?? new Date();
-    }
-
-    await tx.hirePurchaseContract.update({
-      where: { id: contract.id },
-      data: contractUpdate,
-    });
-  });
-
-  // A charge made for a paid temporary unlock opens the window now that the
-  // money is in; the evaluation below is what actually opens the phone.
-  await applyTemporaryUnlock(payment.transactionRef, payment.id);
-
-  // Close any unlock window or agent bar this payment has just settled,
-  // before the device is judged — otherwise both wait for tomorrow's cron.
-  await settleTemporaryUnlockOnPayment(contract.id);
-  await safelyEvaluateManagedDeviceForContract(contract.id);
-  notifyPayTrigger(contract.id, 'PAYMENT');
-}
+export { postRecordedPayment };
 
 // Get payment history for contract
 export async function getContractPayments(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -620,26 +523,22 @@ export async function recordManualPayment(req: AuthenticatedRequest, res: Respon
       exists = await prisma.paymentTransaction.findUnique({ where: { transactionRef } });
     }
 
-    const payment = await prisma.paymentTransaction.create({
-      data: {
-        transactionRef,
-        contractId,
-        customerId_uuid: customer.id_uuid,
-        amount: paymentAmount,
-        paymentMethod: paymentMethod || 'CASH',
-        externalRef: reference,
-        status: 'SUCCESS',
-        paymentDate: new Date(),
-        metadata: JSON.stringify({
-          recordedBy: req.user!.id,
-          notes,
-          isManual: true,
-        }),
-      },
+    // Recorded and posted in one step: if posting fails nothing is saved, so
+    // the staff member sees the error and can simply record it again.
+    const payment = await createAndPostPayment({
+      transactionRef,
+      contractId,
+      customerId_uuid: customer.id_uuid,
+      amount: paymentAmount,
+      paymentMethod: paymentMethod || 'CASH',
+      externalRef: reference,
+      paymentDate: new Date(),
+      metadata: JSON.stringify({
+        recordedBy: req.user!.id,
+        notes,
+        isManual: true,
+      }),
     });
-
-    // Process the payment
-    await processSuccessfulPayment(payment.id);
 
     await createAuditLog({
       userId: req.user!.id,
@@ -3070,11 +2969,11 @@ export async function handleUssdFulfillment(req: Request, res: Response): Promis
           ? OrderInfo.Payment.AmountAfterCharges
           : payment.amount;
 
-      // Claimed, so a payment callback arriving at the same moment cannot post it twice.
-      const claimed = await prisma.paymentTransaction.updateMany({
-        where: { id: payment.id, status: { in: ['PENDING', 'FAILED'] } },
+      // Claimed and posted in one step, so a payment callback arriving at the
+      // same moment cannot post it twice, and a failure leaves it to retry.
+      await claimAndPostPayment(payment.id, {
+        from: ['PENDING', 'FAILED'],
         data: {
-          status: 'SUCCESS',
           paymentDate: new Date(),
           externalRef: OrderId,
           metadata: JSON.stringify({
@@ -3085,9 +2984,6 @@ export async function handleUssdFulfillment(req: Request, res: Response): Promis
           }),
         },
       });
-
-      // Use the canonical processSuccessfulPayment to update installments and contract totals
-      if (claimed.count > 0) await processSuccessfulPayment(payment.id);
     }
 
     // Always acknowledge fulfillment to Hubtel with 'success' — regardless of whether we found a matching

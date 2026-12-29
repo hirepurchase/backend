@@ -3,6 +3,7 @@ import { createAuditLog } from '../auditService';
 import { checkCharge, ChargeCheck, isPaystackConfigured } from './paystack';
 import { failUssdRemittance, settleUssdRemittance } from '../agentDepositUssdService';
 import { roundMoney } from '../../utils/helpers';
+import { claimAndPostPayment } from '../paymentPosting';
 
 /**
  * Settling a payment once its gateway has answered, whichever path the answer
@@ -23,9 +24,10 @@ function mergeMetadata(raw: string | null | undefined, note: Record<string, unkn
 
 /**
  * Record a customer payment's result. SUCCESS is claimed from PENDING or
- * FAILED (a success can arrive after a failure) and then posted: allocation,
- * contract totals, paid unlock, device. FAILED only ever replaces PENDING.
- * Returns whether this call changed the payment.
+ * FAILED (a success can arrive after a failure) and posted in the same step:
+ * allocation and contract totals, then the paid unlock and the device (see
+ * paymentPosting). FAILED only ever replaces PENDING. Returns whether this
+ * call changed the payment.
  */
 export async function settleCustomerPayment(
   paymentId: string,
@@ -33,35 +35,27 @@ export async function settleCustomerPayment(
   note: Record<string, unknown> = {},
   extra: { externalRef?: string | null; failureReason?: string | null; gatewayFee?: number | null } = {},
 ): Promise<boolean> {
-  const claimed = await prisma.paymentTransaction.updateMany({
-    // SUCCESS claims a waiting or failed payment only: a reversed one (refunded
-    // or charged back) is never credited again by a late or repeated answer.
-    where: outcome === 'SUCCESS' ? { id: paymentId, status: { in: ['PENDING', 'FAILED'] } } : { id: paymentId, status: 'PENDING' },
-    data:
-      outcome === 'SUCCESS'
-        ? {
-            status: 'SUCCESS',
-            paymentDate: new Date(),
-            failureReason: null,
-            ...(extra.externalRef ? { externalRef: extra.externalRef } : {}),
-            ...(extra.gatewayFee != null ? { gatewayFee: extra.gatewayFee } : {}),
-          }
-        : { status: 'FAILED', failureReason: (extra.failureReason || 'Payment failed').slice(0, 250) },
-  });
-  if (claimed.count === 0) return false;
-
   const row = await prisma.paymentTransaction.findUnique({ where: { id: paymentId }, select: { metadata: true } });
-  await prisma.paymentTransaction.update({
-    where: { id: paymentId },
-    data: { metadata: mergeMetadata(row?.metadata, { ...note, settledAt: new Date().toISOString() }) },
-  });
-
+  const metadata = mergeMetadata(row?.metadata, { ...note, settledAt: new Date().toISOString() });
   if (outcome === 'SUCCESS') {
-    // Imported when needed: the payment controller imports the gateways.
-    const { postRecordedPayment } = await import('../../controllers/paymentController');
-    await postRecordedPayment(paymentId);
+    // A waiting or failed payment only: a reversed one (refunded or charged
+    // back) is never credited again by a late or repeated answer.
+    return claimAndPostPayment(paymentId, {
+      from: ['PENDING', 'FAILED'],
+      data: {
+        paymentDate: new Date(),
+        failureReason: null,
+        metadata,
+        ...(extra.externalRef ? { externalRef: extra.externalRef } : {}),
+        ...(extra.gatewayFee != null ? { gatewayFee: extra.gatewayFee } : {}),
+      },
+    });
   }
-  return true;
+  const failed = await prisma.paymentTransaction.updateMany({
+    where: { id: paymentId, status: 'PENDING' },
+    data: { status: 'FAILED', failureReason: (extra.failureReason || 'Payment failed').slice(0, 250), metadata },
+  });
+  return failed.count > 0;
 }
 
 async function auditMismatch(reference: string, check: ChargeCheck, expected: number, kind: string): Promise<void> {
@@ -285,4 +279,58 @@ export async function sweepPaystackCustomerPayments(now: Date = new Date()): Pro
     }
   }
   return { checked: rows.length, settled, failed };
+}
+
+/**
+ * Hubtel customer payments still waiting after five minutes: ask Hubtel, and
+ * post any it reports as paid. The safety net for a callback that never came
+ * or whose posting failed (the payment then stays waiting; see paymentPosting).
+ * Only successes are acted on: failures keep their own path (the callback,
+ * with its retry schedule, or the admin reconcile). Newest first, at most 50 a
+ * run; stops after three errors in a row (Hubtel unreachable or refusing).
+ */
+const HUBTEL_SWEEP_AFTER_MS = 5 * 60_000;
+const HUBTEL_SWEEP_WINDOW_MS = 3 * 24 * 3600_000;
+
+export async function sweepHubtelCustomerPayments(
+  now: Date = new Date(),
+  check?: (reference: string) => Promise<any>,
+): Promise<{ checked: number; settled: number; errors: number }> {
+  const rows = await prisma.paymentTransaction.findMany({
+    where: {
+      gateway: 'HUBTEL',
+      paymentMethod: { in: ['HUBTEL_MOMO', 'HUBTEL_REGULAR', 'HUBTEL_DIRECT_DEBIT'] },
+      status: 'PENDING',
+      externalRef: { not: null },
+      createdAt: { lt: new Date(now.getTime() - HUBTEL_SWEEP_AFTER_MS), gt: new Date(now.getTime() - HUBTEL_SWEEP_WINDOW_MS) },
+    },
+    select: { id: true, transactionRef: true },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+  if (rows.length === 0) return { checked: 0, settled: 0, errors: 0 };
+  // Imported when needed: the payment controller and the Hubtel service import the gateways.
+  const { hubtelTransactionOutcome } = await import('../../controllers/paymentController');
+  const ask = check ?? (await import('../hubtelService')).checkHubtelPaymentStatus;
+  let checked = 0;
+  let settled = 0;
+  let errors = 0;
+  let inARow = 0;
+  for (const row of rows) {
+    try {
+      const answer = await ask(row.transactionRef);
+      checked++;
+      inARow = 0;
+      const raw = String(answer?.data?.status || answer?.Data?.Status || answer?.data?.Status || '').toUpperCase();
+      if (hubtelTransactionOutcome(raw) !== 'SUCCESS') continue;
+      if (await settleCustomerPayment(row.id, 'SUCCESS', { hubtelStatus: raw, sweptAt: now.toISOString() })) settled++;
+    } catch (error: any) {
+      errors++;
+      if (++inARow >= 3) {
+        console.error(`[HubtelSweep] stopped after 3 errors in a row; last: ${error?.message || error}`);
+        break;
+      }
+    }
+  }
+  return { checked, settled, errors };
 }

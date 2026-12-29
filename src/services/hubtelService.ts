@@ -3,13 +3,7 @@ import prisma from '../config/database';
 import { sendPaymentFailureNotification } from './notificationService';
 import { getRetrySettings, calculateNextRetryDate } from './paymentRetryService';
 import { appendWebhookToken } from '../utils/callbackSecurity';
-import { safelyEvaluateManagedDeviceForContract } from './deviceControlPolicyService';
-import { settleTemporaryUnlockOnPayment } from './temporaryUnlockService';
-import { applyTemporaryUnlock } from './paidUnlockService';
-import { roundMoney, isMoneyGte } from '../utils/helpers';
-import { allocatePaymentAcrossContract, moneyTowardsPrice, principalOutstanding } from './paymentAllocationService';
-import { OWED_PENALTY_WHERE } from './penaltyService';
-import { notifyPayTrigger } from './payTrigger/events';
+import { claimAndPostPayment } from './paymentPosting';
 
 // Hubtel API Configuration
 const HUBTEL_POS_SALES_ID = process.env.HUBTEL_POS_SALES_ID || '';
@@ -597,19 +591,6 @@ export async function processHubtelCallback(callbackData: unknown): Promise<void
     // Find the payment transaction
     const payment = await prisma.paymentTransaction.findUnique({
       where: { transactionRef: clientReference },
-      include: {
-        contract: {
-          include: {
-            installments: {
-              where: { status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] } },
-              orderBy: { installmentNo: 'asc' },
-            },
-            penalties: {
-              where: OWED_PENALTY_WHERE,
-            },
-          },
-        },
-      },
     });
 
     if (!payment) {
@@ -661,31 +642,30 @@ export async function processHubtelCallback(callbackData: unknown): Promise<void
     // Only a payment still waiting, or marked failed, can change here. A
     // reversed one stays reversed: a late or repeated callback must not credit
     // it again.
-    const updatedPayment = await prisma.paymentTransaction.updateMany({
-      where: {
-        id: payment.id,
-        status: { in: ['PENDING', 'FAILED'] },
-      },
-      data: {
-        status: paymentStatus,
-        externalRef: externalTransactionId || transactionId || payment.externalRef,
-        paymentDate: paymentStatus === 'SUCCESS'
-          ? (paymentDate ? new Date(paymentDate) : new Date())
-          : null,
-        metadata: JSON.stringify(callbackData),
-        failureReason: paymentStatus === 'FAILED' ? failureReason : null,
-        nextRetryAt,
-      },
-    });
-
-    if (updatedPayment.count === 0) {
-      console.log('Ignoring duplicate Hubtel callback after status check:', payment.transactionRef);
-      return;
+    const changes = {
+      externalRef: externalTransactionId || transactionId || payment.externalRef,
+      metadata: JSON.stringify(callbackData),
+      nextRetryAt,
+    };
+    let changed: boolean;
+    if (paymentStatus === 'SUCCESS') {
+      // Marked paid and posted in one step: if posting fails, the payment is
+      // still waiting and a repeated callback or the sweep posts it.
+      changed = await claimAndPostPayment(payment.id, {
+        from: ['PENDING', 'FAILED'],
+        data: { ...changes, paymentDate: paymentDate ? new Date(paymentDate) : new Date(), failureReason: null },
+      });
+    } else {
+      const updated = await prisma.paymentTransaction.updateMany({
+        where: { id: payment.id, status: { in: ['PENDING', 'FAILED'] } },
+        data: { ...changes, status: paymentStatus, paymentDate: null, failureReason: paymentStatus === 'FAILED' ? failureReason : null },
+      });
+      changed = updated.count > 0;
     }
 
-    // If payment successful, update contract and installments
-    if (paymentStatus === 'SUCCESS' && payment.contract) {
-      await processSuccessfulPayment(payment, payment.contract);
+    if (!changed) {
+      console.log('Ignoring duplicate Hubtel callback after status check:', payment.transactionRef);
+      return;
     }
 
     // If payment failed, send notification to customer
@@ -813,64 +793,6 @@ export async function processPreapprovalCallback(callbackData: unknown): Promise
     console.error('Error processing preapproval callback:', error);
     throw error;
   }
-}
-
-// ==================== HELPER FUNCTIONS ====================
-
-async function processSuccessfulPayment(payment: any, contract: any): Promise<void> {
-  // An unlock's charge is the company's fee, not money towards the contract.
-  let remainingAmount = roundMoney(payment.amount - (payment.unlockFee ?? 0));
-
-  await prisma.$transaction(async (tx) => {
-    const allocation = await allocatePaymentAcrossContract({
-      contractId: contract.id,
-      installments: contract.installments,
-      amount: remainingAmount,
-      tx,
-    });
-    remainingAmount = allocation.remaining;
-
-    // Recalculate totals from all successful payments to prevent drift
-    const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contract.id, tx);
-    const newTotalPaid = roundMoney(contract.depositAmount + paymentsSum);
-    const newOutstandingBalance = principalOutstanding(contract, towardsPrice);
-
-    const contractUpdate: any = {
-      totalPaid: newTotalPaid,
-      outstandingBalance: Math.max(0, newOutstandingBalance),
-    };
-
-    // Same rule as the manual path: unpaid penalties block completion, because
-    // completing releases the device and with it any means of collecting them.
-    const current = await tx.hirePurchaseContract.findUnique({
-      where: { id: contract.id },
-      select: { penaltyOutstanding: true, completedAt: true },
-    });
-    const penaltyDue = current?.penaltyOutstanding ?? 0;
-
-    if (newOutstandingBalance <= 0.005 && penaltyDue <= 0.005) {
-      contractUpdate.status = 'COMPLETED';
-      contractUpdate.outstandingBalance = 0;
-      // Completion pay and the cluster scorecard count completions by this
-      // date; without it a contract paid off through Hubtel never counted.
-      contractUpdate.completedAt = current?.completedAt ?? new Date();
-    }
-
-    await tx.hirePurchaseContract.update({
-      where: { id: contract.id },
-      data: contractUpdate,
-    });
-  });
-
-  // A charge made for a paid temporary unlock opens the window now that the
-  // money is in; the evaluation below is what actually opens the phone.
-  await applyTemporaryUnlock(payment.transactionRef, payment.id);
-
-  // Close any unlock window or agent bar this payment has just settled,
-  // before the device is judged — otherwise both wait for tomorrow's cron.
-  await settleTemporaryUnlockOnPayment(contract.id);
-  await safelyEvaluateManagedDeviceForContract(contract.id);
-  notifyPayTrigger(contract.id, 'PAYMENT');
 }
 
 export default {

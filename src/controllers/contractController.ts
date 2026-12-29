@@ -2566,69 +2566,80 @@ export async function payInstallment(req: AuthenticatedRequest, res: Response): 
       exists = await prisma.paymentTransaction.findUnique({ where: { transactionRef } });
     }
 
-    // Create payment record
-    const payment = await prisma.paymentTransaction.create({
-      data: {
-        transactionRef,
-        contractId,
-        customerId_uuid: customer.id_uuid,
-        amount: paymentAmount,
-        paymentMethod: paymentMethod || 'CASH',
-        externalRef: reference,
-        status: 'SUCCESS',
-        paymentDate: new Date(),
-        metadata: JSON.stringify({
-          recordedBy: req.user!.id,
-          notes,
-          isManual: true,
-          installmentId,
-        }),
-      },
-    });
+    // The payment, the instalment and the contract totals are saved together:
+    // a failure part-way used to leave a recorded payment on no instalment.
+    const { moneyTowardsPrice, principalOutstanding } = await import('../services/paymentAllocationService');
+    const { POSTING_TX_OPTIONS } = await import('../services/paymentPosting');
+    const OVERPAID = 'INSTALLMENT_PAID_MEANWHILE';
+    let payment;
+    try {
+      payment = await prisma.$transaction(async (tx) => {
+        // One posting per contract at a time, and the instalment read after the lock.
+        await tx.$queryRaw`SELECT id FROM "HirePurchaseContract" WHERE id = ${contractId} FOR UPDATE`;
+        const current = await tx.installmentSchedule.findUniqueOrThrow({ where: { id: installmentId } });
+        // Another payment may have landed on it since the check above.
+        if (current.paidAmount + paymentAmount > current.amount + 0.005) throw new Error(OVERPAID);
 
-    // Update installment
-    const newPaidAmount = installment.paidAmount + paymentAmount;
-    const isFullyPaid = newPaidAmount >= installment.amount;
+        const created = await tx.paymentTransaction.create({
+          data: {
+            transactionRef,
+            contractId,
+            customerId_uuid: customer.id_uuid,
+            amount: paymentAmount,
+            paymentMethod: paymentMethod || 'CASH',
+            externalRef: reference,
+            status: 'SUCCESS',
+            paymentDate: new Date(),
+            metadata: JSON.stringify({
+              recordedBy: req.user!.id,
+              notes,
+              isManual: true,
+              installmentId,
+            }),
+          },
+        });
 
-    await prisma.installmentSchedule.update({
-      where: { id: installmentId },
-      data: {
-        paidAmount: newPaidAmount,
-        status: isFullyPaid ? 'PAID' : 'PARTIAL',
-        paidAt: isFullyPaid ? new Date() : installment.paidAt,
-      },
-    });
+        const newPaidAmount = current.paidAmount + paymentAmount;
+        const instalmentPaid = newPaidAmount >= current.amount;
+        await tx.installmentSchedule.update({
+          where: { id: installmentId },
+          data: {
+            paidAmount: newPaidAmount,
+            status: instalmentPaid ? 'PAID' : 'PARTIAL',
+            paidAt: instalmentPaid ? new Date() : current.paidAt,
+          },
+        });
 
-    // Update contract totals
-    const updatedContract = await prisma.hirePurchaseContract.findUnique({
-      where: { id: contractId },
-      include: {
-        installments: true,
-      },
-    });
-
-    if (updatedContract) {
-      // totalPaid is deposit + successful payments, measured against totalPrice —
-      // the same rule processSuccessfulPayment and recordManualPayment apply.
-      // Summing installment paidAmount against financeAmount instead silently
-      // dropped the deposit and overstated what the customer still owed.
-      const { moneyTowardsPrice, principalOutstanding } = await import('../services/paymentAllocationService');
-      const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contractId, prisma);
-      const totalPaid = roundMoneyShared(updatedContract.depositAmount + paymentsSum);
-      // Late-charge money is not towards the price, and unpaid late charges
-      // block completion, as on every other payment path.
-      const outstandingBalance = principalOutstanding(updatedContract, towardsPrice);
-      const isFullyPaid = outstandingBalance <= 0.005 && (updatedContract.penaltyOutstanding ?? 0) <= 0.005;
-
-      await prisma.hirePurchaseContract.update({
-        where: { id: contractId },
-        data: {
-          totalPaid,
-          outstandingBalance: Math.max(0, isFullyPaid ? 0 : outstandingBalance),
-          status: isFullyPaid ? 'COMPLETED' : 'ACTIVE',
-          completedAt: isFullyPaid ? (contract.completedAt ?? new Date()) : null,
-        },
-      });
+        const updatedContract = await tx.hirePurchaseContract.findUnique({ where: { id: contractId } });
+        if (updatedContract) {
+          // totalPaid is deposit + successful payments, measured against totalPrice —
+          // the same rule every other payment path applies. Summing installment
+          // paidAmount against financeAmount instead silently dropped the deposit
+          // and overstated what the customer still owed.
+          const { paymentsSum, towardsPrice } = await moneyTowardsPrice(contractId, tx);
+          const totalPaid = roundMoneyShared(updatedContract.depositAmount + paymentsSum);
+          // Late-charge money is not towards the price, and unpaid late charges
+          // block completion, as on every other payment path.
+          const outstandingBalance = principalOutstanding(updatedContract, towardsPrice);
+          const isFullyPaid = outstandingBalance <= 0.005 && (updatedContract.penaltyOutstanding ?? 0) <= 0.005;
+          await tx.hirePurchaseContract.update({
+            where: { id: contractId },
+            data: {
+              totalPaid,
+              outstandingBalance: Math.max(0, isFullyPaid ? 0 : outstandingBalance),
+              status: isFullyPaid ? 'COMPLETED' : 'ACTIVE',
+              completedAt: isFullyPaid ? (contract.completedAt ?? new Date()) : null,
+            },
+          });
+        }
+        return created;
+      }, POSTING_TX_OPTIONS);
+    } catch (error: any) {
+      if (error?.message === OVERPAID) {
+        res.status(409).json({ error: 'This instalment was paid by another payment a moment ago. Refresh and check the balance.' });
+        return;
+      }
+      throw error;
     }
 
     await createAuditLog({
